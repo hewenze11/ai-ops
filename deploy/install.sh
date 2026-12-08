@@ -1,161 +1,177 @@
 #!/usr/bin/env bash
-# AI Ops 主服务 · 一条命令部署脚本
+# AI Ops 主服务 · 一条命令部署脚本（傻瓜版）
 #
-# 用法（在目标 Linux 上，exact one-liner）：
-#   curl -fsSL https://github.com/hewenze11/ai-ops/releases/latest/download/install.sh | bash
-# 或者下载后本地执行：
-#   bash install.sh
+# 用法（在目标 Linux 上，一条命令）：
+#   curl -fsSL https://github.com/hewenze11/ai-ops/releases/latest/download/install.sh | sudo bash
 #
-# 这个脚本会：
-#   1. 检查必需环境（docker / compose / curl / openssl）
-#   2. 缺少的环境，交互式询问你是否安装（不会静默改你的系统）
-#   3. 拉取纯净镜像，创建专属目录，生成配置文件与管理员 Token
-#   4. 启动服务，并打印访问地址
+# 也可以先下载再执行（能传参数）：
+#   curl -fsLO https://github.com/hewenze11/ai-ops/releases/latest/download/install.sh
+#   sudo bash install.sh --port 8765 --bind 0.0.0.0
 #
-# 不做的事：不安装 Nginx、不配置 TLS、不帮你打开公网、不写入任何模型 Key。
-
+# 它做什么：
+#   1. 检查 docker / compose / curl；缺了会问你，同意后自动装
+#   2. 建专属目录（默认 /opt/ai-ops），写一个带注释的配置文件
+#   3. 生成管理员 Token（0600，容器内以 10001 用户读取）
+#   4. 拉镜像启动；镜像仓库拉不到时，自动改用发布包里的镜像文件
+#   5. 等 /healthz 通过，打印访问地址和 Token
+#
+# 它不做什么：不装 Nginx、不配 TLS、不自动对公网开放、不写模型 Key。
+#
+# 参数：
+#   --port 8765          对外端口（默认 8765）
+#   --bind 0.0.0.0       监听地址（默认 0.0.0.0；只想本机访问填 127.0.0.1）
+#   --dir /opt/ai-ops    安装目录
+#   --image <ref>        指定镜像（默认 ghcr.io/hewenze11/ai-ops:latest）
+#   -y, --yes            不交互，缺环境时直接装
 set -euo pipefail
 
-APP_NAME="ai-ops"
-IMAGE_DEFAULT="ghcr.io/hewenze11/ai-ops:latest"
-INSTALL_DIR="${AI_OPS_DIR:-/opt/ai-ops}"
-PORT_DEFAULT="8765"
+APP="ai-ops"
+IMAGE="${AI_OPS_IMAGE:-ghcr.io/hewenze11/ai-ops:latest}"
+DIR="${AI_OPS_DIR:-/opt/ai-ops}"
+PORT="8765"
+BIND="0.0.0.0"
 ASSUME_YES=0
+RELEASE_BASE="${AI_OPS_RELEASE_BASE:-https://github.com/hewenze11/ai-ops/releases/latest/download}"
 
-for arg in "$@"; do
-  case "$arg" in
-    -y|--yes) ASSUME_YES=1 ;;
-    -d=*|--dir=*) INSTALL_DIR="${arg#*=}" ;;
-    --dir) shift ;;
-    -h|--help)
-      sed -n '2,/^set -euo/p' "$0" | sed -e 's/^# \{0,1\}//' -e '/^set -euo/d'
-      exit 0 ;;
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --port) PORT="$2"; shift 2 ;;
+    --bind) BIND="$2"; shift 2 ;;
+    --dir) DIR="$2"; shift 2 ;;
+    --image) IMAGE="$2"; shift 2 ;;
+    -y|--yes) ASSUME_YES=1; shift ;;
+    -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) printf '未知参数：%s（用 --help 看用法）\n' "$1" >&2; exit 2 ;;
   esac
 done
 
-c_reset=$'\033[0m'; c_ok=$'\033[32m'; c_warn=$'\033[33m'; c_err=$'\033[31m'; c_info=$'\033[36m'
-say()  { printf '%s\n' "$*"; }
-ok()   { printf '%s✓%s %s\n' "$c_ok" "$c_reset" "$*"; }
-warn() { printf '%s!%s %s\n' "$c_warn" "$c_reset" "$*"; }
-err()  { printf '%s✗%s %s\n' "$c_err" "$c_reset" "$*" >&2; }
-step() { printf '\n%s==> %s%s\n' "$c_info" "$*" "$c_reset"; }
+if [ -t 1 ]; then
+  C_OK=$'\033[32m'; C_WARN=$'\033[33m'; C_ERR=$'\033[31m'; C_STEP=$'\033[36m'; C_OFF=$'\033[0m'
+else
+  C_OK=; C_WARN=; C_ERR=; C_STEP=; C_OFF=
+fi
+ok()   { printf '%s✓%s %s\n' "$C_OK" "$C_OFF" "$*"; }
+warn() { printf '%s!%s %s\n' "$C_WARN" "$C_OFF" "$*" >&2; }
+die()  { printf '%s✗%s %s\n' "$C_ERR" "$C_OFF" "$*" >&2; exit 1; }
+step() { printf '\n%s==> %s%s\n' "$C_STEP" "$*" "$C_OFF"; }
 
-ask_yes_no() {
-  # $1 = question. Returns 0 for yes.
-  if [ "$ASSUME_YES" -eq 1 ]; then return 0; fi
-  if [ ! -t 0 ]; then
-    warn "非交互环境，默认不安装：$1"
-    return 1
-  fi
+ask() { # $1 问题；返回 0 表示同意
+  [ "$ASSUME_YES" -eq 1 ] && return 0
+  if [ ! -e /dev/tty ]; then warn "非交互环境，不自动安装：$1"; return 1; fi
   local reply
-  read -r -p "$1 [y/N] " reply </dev/tty || true
+  printf '%s [y/N] ' "$1"
+  read -r reply </dev/tty || true
   case "$reply" in [yY]|[yY][eE][sS]) return 0 ;; *) return 1 ;; esac
 }
 
-require_root_or_sudo() {
-  if [ "$(id -u)" -eq 0 ]; then SUDO=""; return; fi
-  if command -v sudo >/dev/null 2>&1; then SUDO="sudo"; return; fi
-  err "需要 root 权限创建 $INSTALL_DIR，且系统没有 sudo。请用 root 运行。"
-  exit 1
-}
+# ---------------------------------------------------------------- 0. 基本检查
+[ "$(id -u)" -eq 0 ] || die "需要 root 权限。请用：curl -fsSL <地址> | sudo bash"
 
-install_docker() {
-  warn "自动安装 Docker 会修改系统软件源并需要 root。"
-  if ! ask_yes_no "是否现在自动安装 Docker（使用官方 get.docker.com 脚本）？"; then
-    err "请先手动安装 Docker Engine + Compose v2，然后重新运行本脚本。"
-    exit 1
-  fi
-  require_root_or_sudo
-  curl -fsSL https://get.docker.com | $SUDO sh
-  $SUDO systemctl enable --now docker || true
-}
-
-step "检查运行环境"
-missing=()
-for bin in docker curl; do
-  command -v "$bin" >/dev/null 2>&1 && ok "$bin 已安装" || { warn "缺少 $bin"; missing+=("$bin"); }
-done
-if command -v docker >/dev/null 2>&1; then
-  if docker compose version >/dev/null 2>&1; then ok "docker compose v2 已安装"; else warn "缺少 docker compose v2"; missing+=("docker compose"); fi
+if [ -r /etc/os-release ]; then
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  ok "系统：${PRETTY_NAME:-$ID}"
 fi
-if command -v openssl >/dev/null 2>&1; then ok "openssl 已安装"; else warn "缺少 openssl（用于生成管理员 Token）"; missing+=("openssl"); fi
 
-if printf '%s\n' "${missing[@]:-}" | grep -q docker; then
-  install_docker
-fi
-if printf '%s\n' "${missing[@]:-}" | grep -q openssl; then
-  if ask_yes_no "是否安装 openssl？"; then
-    require_root_or_sudo
-    if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y openssl
-    elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y openssl
-    elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y openssl
-    else err "无法自动安装 openssl，请手动安装。"; exit 1; fi
+# ---------------------------------------------------------------- 1. Docker
+if ! command -v docker >/dev/null 2>&1; then
+  warn "没有安装 Docker"
+  if ask "现在自动安装 Docker 吗？（官方脚本，会加 Docker 的软件源）"; then
+    step "安装 Docker"
+    if ! curl -fsSL --max-time 60 https://get.docker.com -o /tmp/get-docker.sh; then
+      warn "拉不到官方安装脚本，改用系统软件源"
+      if command -v apt-get >/dev/null 2>&1; then
+        apt-get update -qq && apt-get install -y -qq docker.io docker-compose-v2
+      elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y docker docker-compose-plugin
+      elif command -v yum >/dev/null 2>&1; then
+        yum install -y docker docker-compose-plugin
+      else
+        die "没有可用的软件包管理器，请手动安装 Docker + Compose v2 后重跑"
+      fi
+    else
+      sh /tmp/get-docker.sh || die "Docker 安装失败；可手动安装后重跑"
+    fi
+    systemctl enable --now docker >/dev/null 2>&1 || true
+    command -v docker >/dev/null 2>&1 || die "Docker 安装后仍不可用，请手动安装"
   else
-    err "缺少 openssl，无法生成管理员 Token。"; exit 1
+    die "需要 Docker Engine 与 Compose v2：https://docs.docker.com/engine/install/"
   fi
 fi
 
-require_root_or_sudo
-
-step "准备专属目录 $INSTALL_DIR"
-if [ -e "$INSTALL_DIR" ]; then
-  warn "目录已存在：$INSTALL_DIR"
-  else
-  $SUDO install -d -m 700 -o 10001 -g 10001 "$INSTALL_DIR"
-  $SUDO install -d -m 700 -o 10001 -g 10001 "$INSTALL_DIR/state"
-  $SUDO install -d -m 700 -o 10001 -g 10001 "$INSTALL_DIR/secrets"
-  $SUDO install -d -m 700 -o 10001 -g 10001 "$INSTALL_DIR/logs"
-  $SUDO install -d -m 700 -o 10001 -g 10001 "$INSTALL_DIR/memory"
-  $SUDO install -d -m 700 -o 10001 -g 10001 "$INSTALL_DIR/connector"
-  ok "已创建 state / secrets / logs / memory"
-fi
-
-cfg="$INSTALL_DIR/ai-ops.env"
-if [ -f "$cfg" ]; then
-  ok "配置文件已存在，保留不覆盖：$cfg"
+if docker compose version >/dev/null 2>&1; then
+  COMPOSE="docker compose"
+elif command -v docker-compose >/dev/null 2>&1; then
+  COMPOSE="docker-compose"
 else
-  $SUDO tee "$cfg" >/dev/null <<EOF
-# AI Ops 主服务配置文件（纯文本，自己编辑）
-# 这里只有关键项；改完执行：docker compose --env-file ai-ops.env up -d
+  die "缺少 docker compose v2。Debian/Ubuntu：apt install docker-compose-v2"
+fi
+docker info >/dev/null 2>&1 || die "Docker 守护进程没在运行：systemctl start docker"
+ok "Docker 可用（$($COMPOSE version --short 2>/dev/null || echo compose)）"
 
-# 镜像地址（默认最新发布版）
-AI_OPS_IMAGE=${IMAGE_DEFAULT}
-# 监听地址：127.0.0.1 只能本机访问；0.0.0.0 允许其它机器访问
-AI_OPS_BIND=0.0.0.0
-# 控制台端口
-AI_OPS_PORT=${PORT_DEFAULT}
-# 全局日志目录（容器内映射）
-AI_OPS_LOG_DIR=${INSTALL_DIR}/logs
-# 角色记忆目录
-AI_OPS_MEMORY_DIR=${INSTALL_DIR}/memory
-# 可选后台能力，按需改成 1
+command -v curl >/dev/null 2>&1 || die "缺少 curl，请先安装：apt install curl"
+
+# ---------------------------------------------------------- 2. 目录与配置
+step "准备安装目录 $DIR"
+if [ -e "$DIR" ] && [ -n "$(ls -A "$DIR" 2>/dev/null || true)" ]; then
+  if [ -f "$DIR/compose.yaml" ] || [ -f "$DIR/docker-compose.yml" ]; then
+    warn "$DIR 里已经有部署文件，本次只补齐缺失部分，不覆盖已有配置与 Token"
+  else
+    die "$DIR 已存在且非空，但看不到部署文件。换个 --dir，或先自行清理"
+  fi
+fi
+mkdir -p "$DIR"/{state,secrets,connector,logs,memory}
+chmod 700 "$DIR/secrets"
+
+if [ ! -s "$DIR/secrets/admin_token" ]; then
+  umask 077
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 32 >"$DIR/secrets/admin_token"
+  else
+    head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$DIR/secrets/admin_token"
+  fi
+  chmod 600 "$DIR/secrets/admin_token"
+  ok "已生成管理员 Token"
+else
+  ok "沿用已有管理员 Token"
+fi
+# 容器内以 uid 10001 运行
+chown -R 10001:10001 "$DIR/state" "$DIR/secrets" "$DIR/logs" "$DIR/memory" 2>/dev/null || true
+chmod 600 "$DIR/secrets/admin_token"
+
+ENV_FILE="$DIR/ai-ops.env"
+if [ ! -f "$ENV_FILE" ]; then
+  cat >"$ENV_FILE" <<EOF
+# AI Ops 主服务配置 —— 纯文本，直接改，改完执行：
+#   cd $DIR && docker compose --env-file ai-ops.env up -d
+#
+# 镜像地址（升级时把 latest 改成具体版本号更稳）
+AI_OPS_IMAGE=$IMAGE
+# 监听地址与端口：0.0.0.0 允许外部访问；只想本机用就填 127.0.0.1
+AI_OPS_BIND=$BIND
+AI_OPS_PORT=$PORT
+#
+# 可选后台能力，需要再改 1
 AI_OPS_LOCAL_CONNECTOR_ENABLED=0
 AI_OPS_ALERT_NOTIFY_ENABLED=0
 AI_OPS_MEMORY_ARCHIVER_ENABLED=0
-
-# ===== 模型配置（也可以稍后在控制台里填）=====
-# 例：OpenAI 兼容接口
+#
+# ===== 模型（也可以进控制台里填）=====
 # OPENAI_BASE_URL=https://api.openai.com/v1
 # OPENAI_MODEL=gpt-4o-mini
 # OPENAI_API_KEY=
 EOF
-  ok "已生成配置文件：$cfg（含示例与说明）"
-fi
-
-if [ -f "$INSTALL_DIR/secrets/admin_token" ]; then
-  ok "管理员 Token 已存在，保留不覆盖"
+  chmod 600 "$ENV_FILE"
+  ok "已写入配置文件 $ENV_FILE"
 else
-  $SUDO sh -c "umask 077; openssl rand -hex 32 > '$INSTALL_DIR/secrets/admin_token'"
-  $SUDO chown 10001:10001 "$INSTALL_DIR/secrets/admin_token"
-  $SUDO chmod 600 "$INSTALL_DIR/secrets/admin_token"
-  ok "已生成管理员 Token"
+  ok "保留已有配置文件 $ENV_FILE"
 fi
 
-step "写入 Compose 文件"
-$SUDO tee "$INSTALL_DIR/docker-compose.yml" >/dev/null <<'EOF'
+cat >"$DIR/compose.yaml" <<'EOF'
 services:
   control:
     image: ${AI_OPS_IMAGE:-ghcr.io/hewenze11/ai-ops:latest}
+    container_name: ai-ops-control
     restart: unless-stopped
     ports:
       - "${AI_OPS_BIND:-0.0.0.0}:${AI_OPS_PORT:-8765}:8765"
@@ -179,27 +195,99 @@ services:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
 EOF
-ok "已写入 docker-compose.yml"
+ok "已写入 $DIR/compose.yaml"
 
-step "拉取镜像并启动"
-( cd "$INSTALL_DIR" && $SUDO docker compose --env-file ai-ops.env pull && $SUDO docker compose --env-file ai-ops.env up -d --no-build )
-ok "容器已启动"
+# ------------------------------------------------------------ 3. 拿到镜像
+# 优先走镜像仓库。拉不到（网络受限、仓库需要登录）时改用发布包里的镜像
+# 文件，这是国内网络最常见的失败点，所以必须有这条退路。
+step "准备镜像 $IMAGE"
+have_image=0
+if docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  ok "本机已有该镜像"
+  have_image=1
+fi
+
+if [ "$have_image" -eq 0 ]; then
+  printf '正在从镜像仓库拉取（首次约 300MB，慢是正常的）…\n'
+  if timeout 900 docker pull "$IMAGE"; then
+    ok "镜像拉取完成"
+    have_image=1
+  else
+    warn "从镜像仓库拉取失败（常见原因：仓库未公开 / 网络受限）"
+  fi
+fi
+
+if [ "$have_image" -eq 0 ]; then
+  step "改用发布包里的镜像文件"
+  TAR="/tmp/ai-ops-image.tar.gz"
+  rm -f "$TAR"
+  printf '正在下载 %s/ai-ops-image.tar.gz …\n' "$RELEASE_BASE" >&2
+  if curl -fL --retry 3 --retry-delay 2 -# -o "$TAR" "$RELEASE_BASE/ai-ops-image.tar.gz"; then
+    printf '正在导入镜像…\n' >&2
+    load_out="$(docker load -i "$TAR")" || die "镜像导入失败：$TAR"
+    rm -f "$TAR"
+    # The exported tar carries the release tag (…:v0.1.0), not :latest. Point the
+    # config at what was actually loaded, or `compose up` would look for a tag
+    # that does not exist locally.
+    loaded="$(printf '%s\n' "$load_out" | awk '/Loaded image:/{print $3}' | tail -n 1)"
+    if [ -n "$loaded" ]; then
+      IMAGE="$loaded"
+      sed -i "s#^AI_OPS_IMAGE=.*#AI_OPS_IMAGE='$loaded'#" "$ENV_FILE"
+    fi
+    ok "镜像已导入（$IMAGE）"
+    have_image=1
+  else
+    rm -f "$TAR"
+    warn "镜像文件也下载失败"
+  fi
+fi
+[ "$have_image" -eq 1 ] || die "拿不到镜像。可手动 docker pull 后加 --image 指定，或检查网络"
+
+# ------------------------------------------------------------ 4. 启动
+step "启动服务"
+cd "$DIR"
+$COMPOSE --env-file ai-ops.env up -d --no-build --pull never || die "启动失败：cd $DIR && $COMPOSE logs control 查看原因"
 
 step "等待服务就绪"
 ready=0
-for _ in $(seq 1 15); do
-  if curl -fsS "http://127.0.0.1:${PORT_DEFAULT}/healthz" >/dev/null 2>&1; then ready=1; break; fi
+for _ in $(seq 1 30); do
+  if curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then ready=1; break; fi
   sleep 2
 done
-[ "$ready" -eq 1 ] && ok "健康检查通过" || warn "健康检查暂未通过，稍等片刻再访问（查看日志排查）"
 
+TOKEN="$(cat "$DIR/secrets/admin_token")"
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
-say ""
-ok "部署完成。"
-say "  控制台地址：http://${IP:-<服务器IP>}:${PORT_DEFAULT}"
-say "  登录 Token ：${INSTALL_DIR}/secrets/admin_token  （查看：sudo cat ${INSTALL_DIR}/secrets/admin_token）"
-say "  配置文件   ：${INSTALL_DIR}/ai-ops.env"
-say "  日志目录   ：${INSTALL_DIR}/logs   记忆目录：${INSTALL_DIR}/memory"
-say ""
-say "  查看日志：cd ${INSTALL_DIR} && sudo docker compose logs -f control"
-say "  停止服务：cd ${INSTALL_DIR} && sudo docker compose down"
+[ -n "$IP" ] || IP="<你的服务器IP>"
+
+printf '\n'
+if [ "$ready" -eq 1 ]; then ok "服务已就绪"; else warn "服务还没通过健康检查，可能仍在启动：cd $DIR && $COMPOSE logs -f control"; fi
+
+cat <<EOF
+
+────────────────────────────────────────────
+部署完成
+
+控制台地址   http://${IP}:${PORT}/
+管理员 Token ${TOKEN}
+
+配置文件     $DIR/ai-ops.env
+数据目录     $DIR/state
+日志         $DIR/logs
+────────────────────────────────────────────
+
+下一步
+  1. 浏览器打开上面的地址，把 Token 粘贴进去
+  2. 建一个角色（填模型接口，或先关掉模型）
+  3. 注册一台机器，让 AI 连上去
+
+常用命令
+  看日志   cd $DIR && $COMPOSE logs -f control
+  重启     cd $DIR && $COMPOSE --env-file ai-ops.env restart
+  升级     cd $DIR && $COMPOSE --env-file ai-ops.env pull && $COMPOSE --env-file ai-ops.env up -d
+  停止     cd $DIR && $COMPOSE down     （不要加 -v，会删数据）
+
+提示：默认监听 0.0.0.0:$PORT，请确认云安全组已放通该端口；
+     长期对外使用请在前面加 HTTPS 反向代理，别把 Token 走明文网络。
+EOF
+
+printf '\n管理员 Token 只显示这一次，已同时保存在 %s/secrets/admin_token\n' "$DIR"

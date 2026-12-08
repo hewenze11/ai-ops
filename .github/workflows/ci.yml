@@ -53,6 +53,10 @@ jobs:
           context: .
           target: runtime
           push: ${{ github.event_name != 'pull_request' }}
+          # Loading the built image locally is only needed to export it as a
+          # release asset, which is what the installer falls back to when a
+          # registry pull fails (restricted networks, private packages).
+          load: ${{ startsWith(github.ref, 'refs/tags/v') }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
       - name: Package installer for release
@@ -61,6 +65,17 @@ jobs:
           mkdir -p dist
           cp deploy/install.sh dist/install.sh
           sha256sum dist/install.sh > dist/install.sh.sha256
+      - name: Export image for release
+        # `install.sh` prefers a registry pull. When that is not possible the
+        # same release carries the image itself, so one command still works on
+        # a host that cannot reach the registry.
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          IMAGE="ghcr.io/${{ github.repository }}:${{ github.ref_name }}"
+          docker image ls | head -5
+          docker save "$IMAGE" | gzip -6 > dist/ai-ops-image.tar.gz
+          sha256sum dist/ai-ops-image.tar.gz > dist/ai-ops-image.tar.gz.sha256
+          ls -lh dist/
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/v')
         with:
@@ -82,4 +97,6 @@ jobs:
           files: |
             dist/install.sh
             dist/install.sh.sha256
+            dist/ai-ops-image.tar.gz
+            dist/ai-ops-image.tar.gz.sha256
           generate_release_notes: true

@@ -64,7 +64,10 @@ jobs:
         run: |
           mkdir -p dist
           cp deploy/install.sh dist/install.sh
-          sha256sum dist/install.sh > dist/install.sh.sha256
+          # Checksum the file by bare name: `sha256sum dist/install.sh` writes a
+          # path that only resolves from the repo root, so a user who downloaded
+          # just the two files into one directory gets "FAILED open or read".
+          ( cd dist && sha256sum install.sh > install.sh.sha256 )
       - name: Export image for release
         # `install.sh` prefers a registry pull. When that is not possible the
         # same release carries the image itself, so one command still works on
@@ -74,7 +77,7 @@ jobs:
           IMAGE="ghcr.io/${{ github.repository }}:${{ github.ref_name }}"
           docker image ls | head -5
           docker save "$IMAGE" | gzip -6 > dist/ai-ops-image.tar.gz
-          sha256sum dist/ai-ops-image.tar.gz > dist/ai-ops-image.tar.gz.sha256
+          ( cd dist && sha256sum ai-ops-image.tar.gz > ai-ops-image.tar.gz.sha256 )
           ls -lh dist/
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/v')

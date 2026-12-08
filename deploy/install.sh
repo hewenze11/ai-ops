@@ -259,11 +259,23 @@ done
 
 TOKEN="$(cat "$DIR/secrets/admin_token")"
 # A VPC box reports its private address first, which is useless to a human on the
-# internet. Ask an echo service, fall back to the interface address.
-PUBLIC_IP="$( (curl -fsS --max-time 4 https://api.ipify.org 2>/dev/null || curl -fsS --max-time 4 https://ifconfig.me/ip 2>/dev/null || true) | tr -d '[:space:]')"
+# internet, and the common echo services are partly blocked in mainland China, so
+# try several and ignore anything that comes back private.
+PUBLIC_IP=""
+for svc in https://ip.3322.net https://ipinfo.io/ip https://myip.ipip.net https://api.ipify.org; do
+  raw="$(curl -fsS --max-time 4 "$svc" 2>/dev/null || true)"
+  cand="$(printf '%s' "$raw" | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)"
+  case "$cand" in
+    ""|127.*|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) continue ;;
+  esac
+  PUBLIC_IP="$cand"
+  break
+done
 IP="$PUBLIC_IP"
+ADDRESS_NOTE=""
 if [ -z "$IP" ]; then
   IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  ADDRESS_NOTE="（这是本机地址；从别的机器访问请换成服务器公网 IP）"
 fi
 [ -n "$IP" ] || IP="<你的服务器IP>"
 
@@ -275,7 +287,7 @@ cat <<EOF
 ────────────────────────────────────────────
 部署完成
 
-控制台地址   http://${IP}:${PORT}/
+控制台地址   http://${IP}:${PORT}/${ADDRESS_NOTE}
 管理员 Token ${TOKEN}
 
 配置文件     $DIR/ai-ops.env

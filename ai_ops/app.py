@@ -475,12 +475,32 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
             response["agent_token"] = token
         return response
 
+    def _asset_view(db, r, local_id=None, local=None):
+        """One shape for an asset, shared by the list and the detail route.
+
+        The console renders both from the same type. When the detail route
+        returned a reduced object, the detail page crashed on `tags.join` for any
+        asset that had no tags column value -- i.e. every SSH asset. Building the
+        payload once makes that class of drift impossible.
+        """
+        from .connector_ssh import connection_view
+        from .observability import health_view
+        from .account_grants import notes_view
+        from .namelists import tags_for
+        return {
+            "id": r["id"], "name": r["name"],
+            "allowed_users": json.loads(r["allowed_users"]), "notes": r["notes"],
+            "connection_type": connection_view(db, r["id"])["connection_type"],
+            "retired_at": r["retired_at"],
+            "account_notes": notes_view(db, r["id"]),
+            "tags": tags_for(db, r["id"]),
+            "local_enabled": bool(local["enabled"]) if (local is not None and r["id"] == local_id) else None,
+            "health": health_view(db, r, app),
+        }
+
     @app.get("/api/v1/assets", dependencies=[Depends(admin)])
     def list_assets(include_retired: bool = False, include_disabled_local: bool = False):
         with transaction(write=False) as db:
-            from .connector_ssh import connection_view
-            from .observability import health_view
-            from .account_grants import notes_view
             from .connector_local import local_asset_ids
             local = local_asset_ids(db)
             hidden = local['asset_id'] if (local is not None and not local['enabled']) else None
@@ -493,15 +513,7 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
             # default inventory; they remain reachable by id and via lifecycle.
             rows = [r for r in rows if include_retired or r["retired_at"] is None]
             rows.sort(key=lambda r: (r["id"] == local_id, r["id"]))
-            from .namelists import tags_for
-            return [{"id": r["id"], "name": r["name"], "allowed_users": json.loads(r["allowed_users"]), "notes": r["notes"],
-                     "connection_type": connection_view(db, r["id"])["connection_type"],
-                     "retired_at": r["retired_at"],
-                     "account_notes": notes_view(db, r['id']),
-                     "tags": tags_for(db, r['id']),
-                     "local_enabled": bool(local['enabled']) if r['id'] == local_id else None,
-                     "health": health_view(db, r, app)}
-                    for r in rows]
+            return [_asset_view(db, r, local_id, local) for r in rows]
 
     @app.post("/api/v1/assets/{asset_id}/rotate-token", dependencies=[Depends(admin)])
     def rotate_asset_token(asset_id: str, body: RotateToken):
@@ -529,13 +541,13 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
     @app.get("/api/v1/assets/{asset_id}", dependencies=[Depends(admin)])
     def get_asset(asset_id: str):
         with transaction(write=False) as db:
-            from .connector_ssh import connection_view
+            from .connector_local import local_asset_ids
             row = db.execute("SELECT * FROM assets WHERE id=?", (asset_id,)).fetchone()
             if row is None:
                 raise HTTPException(404, "Asset not found")
-            from .account_grants import notes_view
-            return {"id": row["id"], "name": row["name"], "account_notes": notes_view(db, row['id']), "allowed_users": json.loads(row["allowed_users"]),
-                    "notes": row["notes"], "connection_type": connection_view(db, row["id"])["connection_type"],
+            local = local_asset_ids(db)
+            local_id = local['asset_id'] if local is not None else None
+            return {**_asset_view(db, row, local_id, local),
                     "previous_token_active": bool(row["previous_token_hash"] and row["previous_token_expires"] is not None and time.time() <= row["previous_token_expires"]),
                     "previous_token_expires": row["previous_token_expires"]}
 

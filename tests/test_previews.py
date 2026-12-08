@@ -233,3 +233,45 @@ def test_the_diff_is_shown_unmasked_because_that_is_what_is_approved():
     assert "+password = new-secret" in card["previews"][0]["diff"]
     # Other fields on the same card are still scrubbed as before.
     assert card["kind"] == "approval"
+
+
+# --- where the console reads it -------------------------------------------
+
+def test_the_task_detail_carries_the_diff_and_the_list_carries_only_a_flag():
+    """The diff viewer opens a task, so the detail view must hold the diff.
+
+    The list endpoint is a page of a hundred tasks; shipping a 512 KB diff per
+    row would make it unusable, so it carries a boolean and nothing else.
+    """
+    client, h, agent = env()
+    _, task_id = propose(client, h)
+    before = client.get(f"/api/v1/tasks/{task_id}", headers=h).json()
+    assert before["previews"] == []
+    listed = {row["id"]: row for row in
+              client.get("/api/v1/console/tasks", headers=h).json()}
+    assert listed[task_id]["previewed"] is False
+
+    task = claim(client, agent)
+    report(client, agent, task, preview_body(task))
+
+    detail = client.get(f"/api/v1/tasks/{task_id}", headers=h).json()
+    assert detail["state"] == "awaiting_approval"
+    assert len(detail["previews"]) == 1
+    preview = detail["previews"][0]
+    assert preview["step_index"] == 1 and preview["path"] == PATH
+    assert "+worker_processes 4;" in preview["diff"]
+    assert (preview["added"], preview["removed"]) == (1, 1)
+    assert preview["result_sha256"] == RESULT and preview["base_sha256"] == BASE
+    assert preview["file_mode"] == "0644" and preview["truncated"] is False
+
+    listed = {row["id"]: row for row in
+              client.get("/api/v1/console/tasks", headers=h).json()}
+    assert listed[task_id]["previewed"] is True
+    # The flag is a flag: the diff itself is not duplicated into the list.
+    assert "previews" not in listed[task_id]
+
+    # Approving keeps the diff readable: it is the record of what was approved.
+    client.post(f"/api/v1/tasks/{task_id}/approve", headers=h, json={})
+    kept = client.get(f"/api/v1/tasks/{task_id}", headers=h).json()
+    assert kept["state"] == "queued" and len(kept["previews"]) == 1
+

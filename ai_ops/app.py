@@ -598,7 +598,12 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
             row = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
             if row is None:
                 raise HTTPException(404, "Task not found")
-            return view(row, db)
+            task = view(row, db)
+            # A file change is approved by reading its diff, so the detail view
+            # carries it. The list endpoint deliberately carries only a flag:
+            # a hundred diffs of up to 512 KB each is not a list payload.
+            task["previews"] = _previews.view(db, task_id)
+            return task
 
     @app.post("/api/v1/tasks/{task_id}/approve", dependencies=[Depends(admin)])
     def approve(task_id: str, body: dict | None = None):

@@ -77,10 +77,15 @@ def install_console(app, transaction, audit, admin):
         if not 1 <= limit <= 500:
             raise HTTPException(422, "Invalid limit")
         with transaction() as db:
+            # One query for the whole page: whether a task carries a host-computed
+            # diff. The diff itself stays in the detail view.
+            previewed = {r["task_id"] for r in
+                         db.execute("SELECT DISTINCT task_id FROM task_previews")}
             return [
                 {"id": r["id"], "role_id": r["role_id"], "asset_id": r["asset_id"],
                  "state": r["state"], "payload": json.loads(r["payload"]),
                  "result": json.loads(r["result"]) if r["result"] else None,
+                 "previewed": r["id"] in previewed,
                  "turn_id": r["turn_id"], "created_at": r["created_at"], "updated_at": r["updated_at"]}
                 for r in db.execute("SELECT * FROM tasks ORDER BY seq DESC LIMIT ?", (limit,))
             ]

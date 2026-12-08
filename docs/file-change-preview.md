@@ -1,0 +1,223 @@
+# 文件改动：副本 → diff → 人工确认 → 覆盖
+
+状态：设计稿（未实现）
+适用：`propose_change` 的文件类动作（`file.write` / `file.append`，新增 `file.patch`）
+
+## 1. 要解决的问题
+
+现在的写文件是「模型把整份新内容交上来，人点同意，覆盖」。三个真实缺陷：
+
+1. **人看不到"改了什么"**。`inbox._approval_view()` 把 `params` 原样交给前端，
+   `file.write` 的 `params.content` 是整份文件正文（上限 1MB）。审批卡上是一坨
+   全文，人只能判断"要不要相信这个模型"，判断不了"这行配置改得对不对"。
+2. **原件没有副本**。Agent 端 `changes._atomic_write()` 是 tmp + rename，保权限、
+   不半写，但覆盖完原件就没了。写坏了没有依据回滚，平台库的备份是 SQLite 的，
+   不含被改的目标文件。
+3. **批准的不是"文件当前的样子"**。`payload_hash` 覆盖 argv + params，防得住
+   "批 A 跑 B"，但没绑定"提案时读到的原件内容"。提案到执行之间文件被别人改过，
+   仍然按批准内容整体覆盖，别人的改动被静默吃掉。
+
+另外有个模型侧的硬限制放大了事故概率：`read_file` 只读 64KB
+（`ai_ops_agent/readonly.py` 的 `limit = 65536`）。文件超过 64KB 时模型看到的
+是被截断的正文，让它"整体重写"必然丢内容。
+
+## 2. 目标
+
+AI 改文件 = 复制原件 → 在副本上改 → 拿副本和原件对比出 diff → 人看 diff 确认 →
+确认后用副本覆盖原件（原件留备份）。并且：
+
+- diff 必须由**主机端从真实文件**算出，模型伪造不了；
+- 批准的内容必须等于写入的内容（结果哈希绑定）；
+- 原件在批准后被别人改过 → 拒绝执行，不覆盖；
+- 写坏了能用备份回滚。
+
+## 3. 非目标
+
+- 不做通用编辑器（不支持二进制、不支持整目录批量重写）。
+- 不允许模型绕过 diff 直接覆盖大文件（这正是要堵的路）。
+- 不改变 `shell.run` 的定位（永远要人批、永远不进触发器）。
+
+## 4. 动作表面
+
+### 4.1 新动作 `file.patch`
+
+```
+file.patch
+  params:
+    path:       绝对路径（复用现有 path 校验 + BASELINE_DENY_PATHS）
+    base_sha256: 提案时读到的原件内容 sha256（hex）
+    edits:       [{old_text, new_text}, ...]，1..20 条
+  program:  '__builtin_patch__'
+  identity: 'file:' + path
+  risk:     high
+  auto_approvable: false      # 和 file.write 一样，永不给触发器
+```
+
+`edits` 的规则（主机端强制，不靠模型自觉）：
+
+- 每条 `old_text` 必须在文件里**恰好出现一次**；0 次 → `PATCH_CONTEXT_NOT_FOUND`，
+  2 次以上 → `PATCH_CONTEXT_AMBIGUOUS`。这条规则就是"改到的位置是对的"。
+- 按顺序应用；后一条的 `old_text` 在前一条应用后的文本里匹配。
+- `new_text` 允许为空（删除）。
+- 结果 hash 由主机端算，不接受模型报价。
+
+### 4.2 既有动作的处理
+
+| 动作 | 改造 |
+|---|---|
+| `file.write` | 目标**已存在** → 走同一条预览闸门，diff = 全文旧 vs 全文新；目标**不存在** → 允许，卡片标注"新建文件"，`base_sha256 = null`，主机端要求文件确实不存在 |
+| `file.append` | 走预览闸门，diff 恒为末尾新增若干行 |
+| 其它动作 | 不动（`service.*`/`k8s.*` 的 argv 本身就是审阅对象） |
+
+## 5. 流程（一次 file.patch 的生命周期）
+
+```
+模型 propose_change(actions=[{action:'file.patch', params:{...}}])
+        │
+        ▼
+控制面 normalize() → payload 里 preview=true，task.state='previewing'
+        │  （不写主机、不进 awaiting_approval）
+        ▼
+Agent claim → changes.execute(preview 分支)：
+   1. 读目标文件，算 base_sha256，与 payload 里的比对：不一致 → PREVIEW_BASE_MISMATCH（提案后文件变了，重新读）
+   2. 在内存副本上按 edits 应用，失败带上具体哪条
+   3. difflib.unified_diff 生成 patch 文本（含上下文 3 行）
+   4. 副本落到 /var/lib/ai-ops-agent/pending/<task_id>/，原件与结果各一份（0600）
+   5. 返回 preview 对象，**不写目标路径**
+        │
+        ▼
+控制面 report：payload.preview 为真 → 写入 task_previews，task.state='awaiting_approval'
+        │  （turn 继续 parked，模型拿不到工具结果，还在等）
+        ▼
+收件箱卡片：unified diff（行号、±统计、路径、base/result sha、文件大小）
+        │
+   批准 ──▶ task.state='queued'，payload 追加 preview_sha256
+        │
+        ▼
+Agent claim → 真正应用：
+   1. 重算目标文件 sha：与 base_sha256 不一致 → FILE_CHANGED_SINCE_APPROVAL（拒绝，不覆盖）
+   2. 重新按 edits 应用，逐条唯一匹配
+   3. 结果 sha 必须等于 result_sha256 → 否则 PATCH_RESULT_MISMATCH
+   4. 原件备份到 /var/lib/ai-ops-agent/backups/files/<UTC 时间>-<task前8位>-<文件名>
+   5. tmp + rename 原子写，沿用原 mode（现有 _atomic_write 的行为保留）
+   6. 回执里带 diff 统计和备份路径
+   弃权/拒绝 ──▶ task.state='rejected'，pending 目录按 retention 清理，主机零改动
+```
+
+## 6. 数据结构
+
+### 6.1 新表 `task_previews`
+
+```sql
+CREATE TABLE task_previews(
+  task_id        TEXT PRIMARY KEY,
+  path           TEXT NOT NULL,
+  base_sha256    TEXT NOT NULL,
+  result_sha256  TEXT NOT NULL,
+  diff           TEXT NOT NULL,      -- unified diff，最多 512KB，超出截断并置 truncated
+  added          INTEGER NOT NULL,
+  removed        INTEGER NOT NULL,
+  file_mode      TEXT,               -- 例如 0644
+  file_size      INTEGER,
+  truncated      INTEGER NOT NULL DEFAULT 0,
+  created_at     REAL NOT NULL
+);
+```
+
+`preview_sha256 = sha256(path, base_sha256, result_sha256, edits, asset_id, run_as)`，
+批准时写进 `payload.approval.preview_sha256`，Agent 应用前重算校验。
+
+### 6.2 任务状态
+
+新增 `previewing`。涉及的位置（都是 `state IN (...)` 列表，逐个补）：
+
+- `app.py` claim 的候选查询（`t.state='queued'` → `('queued','previewing')`，且
+  `previewing` 只匹配 `payload.preview` 为真的任务）；
+- `app.py` 的 busy 判定（`awaiting_approval','claimed','unknown'` 加 `'previewing'`）：
+  同一主机同时只允许一个写意图在途；
+- report 接口按 `payload.preview` 分流，不把预览回执当成任务完成；
+- `retention.py` 清理 `previewing` 超时任务（与 `unknown` 同策略）。
+
+### 6.3 卡片字段
+
+`inbox._approval_view()` 增加：
+
+```json
+"preview": {
+  "path": "/etc/nginx/conf.d/app.conf",
+  "base_sha256": "...", "result_sha256": "...",
+  "added": 3, "removed": 1, "diff": "--- a/... +++ b/... @@ ...",
+  "file_mode": "0644", "file_size": 2211, "truncated": false
+}
+```
+
+`file.write` 的 `params.content` 在卡片上不再直出全文，替换为 `preview.diff`
+（新建文件时给前 200 行 + 总行数）。
+
+## 7. 安全性质（逐条对应威胁）
+
+| 威胁 | 处置 |
+|---|---|
+| 模型伪造 diff 骗批准 | diff 由主机端读真实文件算出，模型只交 edits |
+| 批了 A、跑了 B | 现有 `payload_hash` 已覆盖 argv+params；再加 `preview_sha256` 绑定 base/result |
+| 批准后文件被别人改 | 应用前重算 base_sha256，不一致直接拒绝 |
+| 改错位置（同名串多处） | `old_text` 唯一匹配，否则拒绝 |
+| 大文件被截断后整体重写 | 大文件只能 patch；`file.write` 对已存在文件走 diff 审阅；`read_file` 截断处返回 `truncated` 提示 |
+| 写坏无法回滚 | 覆盖前备份原件，保留 30 天，回滚走同一条 patch 审批 |
+| 无人值守自动写 | `file.patch`/`file.write`/`file.append` 都在 `NEVER_AUTO`，触发器一律拒绝 |
+
+## 8. 失败与边界
+
+- **二进制文件**：`\x00` 出现即拒绝（`PATCH_BINARY_FILE`），不做含糊的"二进制 diff"。
+- **符号链接**：解析后拒绝（`PATCH_SYMLINK`）——目标是链接时，"改这个文件"的语义
+  取决于链接指向，审批人看不到。
+- **超大 diff**：>512KB 或 >5000 行 → 存统计 + 前 500 行，`truncated=true`，
+  卡片提示"仅显示前 500 行，完整 patch 可下载"。绝不静默截断。
+- **编辑条数**：1..20；整个 change set 仍受 `MAX_ACTIONS=10` 约束。
+- **同一路径并发**：两个待批 patch 同路径 → 后批的一个在应用时 base 不匹配而失败，
+  这是正确行为（不排队，避免"批的是什么"漂移）。
+- **文件不存在**：`file.write` 新建可以；`file.patch` 要求文件存在。
+- **权限**：沿用 `run_as` 账号身份写，写不进去就是权限错误，不回退 root。
+
+## 9. 代码改动清单
+
+控制面（`projects/ai-ops`）：
+
+- `ai_ops/actions.py`：`ACTIONS['file.patch']`、`_check_param` 增加 `edits`/`sha256` 类型、
+  `expand()` 里 `preview=True`、`payload_hash` 纳入 `preview_sha256`。
+- `ai_ops/turns.py`：`PROPOSE_CHANGE_SPEC` 的 enum 自动跟随 `ACTIONS`（无需手改）；
+  创建任务时对含文件动作的 step 置 `payload.preview=true`。
+- `ai_ops/inbox.py`：`_approval_view` 增加 `preview` 字段。
+- `ai_ops/app.py`：`previewing` 状态、claim 查询、report 分流、busy 判定。
+- `ai_ops/backup.py` / 迁移：建 `task_previews`（schema 11）。
+- `ai_ops/retention.py`：预览超时清理。
+
+Agent（`projects/ai-ops-agent`）：
+
+- `ai_ops_agent/changes.py`：`BUILDERS['file.patch']`、预览分支、`_apply_edits`、
+  `_backup_original`、`preview_sha256` 校验、`NEVER_AUTO` 增补。
+- `ai_ops_agent/agent.py`：claim 到 `preview` 任务时的回执字段。
+- `tests/test_changes.py`：base 漂移、唯一匹配、结果 hash、备份存在性。
+
+前端（交 Opus，`scratch/lovable-fe`）：
+
+- `components/InboxCards.tsx`：diff 查看器（unified、上下文折叠、±统计、复制/下载 .patch）。
+- `routes/tasks.$id.tsx`：任务详情复用同一查看器。
+
+## 10. 实施分期（每期独立可验收）
+
+1. **动作与执行**：`file.patch` 定义 + Agent 端应用/校验/备份 + 单测（不动状态机，
+   先用 `direct` 手动验证真机写文件）。
+2. **预览闸门**：`previewing` 状态 + 主机端 diff + `task_previews` + 卡片字段 + 审计事件
+   `change.previewed`。
+3. **前端 diff 卡片**（Opus）。
+4. **回滚**：`file.restore`（从备份恢复，同样走 patch 审批）。
+
+预计：第 1 期约 250 行 + 12 个测试；第 2 期约 350 行 + 15 个测试。
+
+## 11. 备选方案与取舍
+
+**备选：模型自带 old_text，控制面直接算 diff（省一次主机往返）。**
+不采用。省下的是一次往返，代价是审批人看到的是模型口述的"原文"，模型可以把危险
+改动包装成无害的样子，而这正是本设计要消除的信任点。只保留一个例外：`file.write`
+新建文件时没有原文件，本来就不存在 diff。

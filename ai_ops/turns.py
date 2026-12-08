@@ -570,9 +570,14 @@ class RoleEngine:
                    'idempotency_key': 'start:' + call['id'],
                    'authorization_revision': auth['authorization_revision'],
                    'execution_grants': auth['execution_grants']}
+        from . import previews as _previews
+        if _previews.needs_preview(payload):
+            payload['preview'] = True
+        state = ('previewing' if payload.get('preview')
+                 else 'awaiting_approval' if needs_human else 'queued')
         db.execute('INSERT INTO tasks(id,role_id,asset_id,payload,state,idempotency_key,created_at,updated_at,turn_id) VALUES(?,?,?,?,?,?,?,?,?)',
                    (task_id, turn['role_id'], asset_id, json.dumps(payload, ensure_ascii=False),
-                    'awaiting_approval' if needs_human else 'queued',
+                    state,
                     payload['idempotency_key'], time.time(), time.time(), turn['id']))
         seconds = (arguments or {}).get('wait_seconds')
         seconds = min(max(int(seconds), 1), waiting.MAX_TIMEOUT_SECONDS) \
@@ -982,9 +987,19 @@ class RoleEngine:
                            'idempotency_key': 'change:' + call_id,
                            'authorization_revision': auth['authorization_revision'],
                            'execution_grants': auth['execution_grants']}
+                # A change that rewrites a file is previewed by the host before a
+                # human is asked: nobody can approve "here is 4KB of new file"
+                # (docs/file-change-preview.md). The turn stays parked while the
+                # host produces the diff, then waits for the same approval it
+                # would have waited for anyway.
+                from . import previews as _previews
+                if _previews.needs_preview(payload):
+                    payload['preview'] = True
+                state = ('previewing' if payload.get('preview')
+                         else 'awaiting_approval' if needs_human else 'queued')
                 db.execute('INSERT INTO tasks(id,role_id,asset_id,payload,state,idempotency_key,created_at,updated_at,turn_id) VALUES(?,?,?,?,?,?,?,?,?)',
                     (task_id, current['role_id'], asset_id, json.dumps(payload, ensure_ascii=False),
-                     'awaiting_approval' if needs_human else 'queued',
+                     state,
                      payload['idempotency_key'], time.time(), time.time(), turn['id']))
                 db.execute("UPDATE role_turns SET state='waiting_tool',pending_task_id=? WHERE id=?", (task_id, turn['id']))
                 self.audit(db, 'change.proposed', task_id, 'model-tool',

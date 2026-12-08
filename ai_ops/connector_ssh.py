@@ -376,6 +376,23 @@ class ConnectorExecutor:
             result['credentials'] = credentials_found
         with self.transaction() as db:
             close_lease(db, task['id'])
+            # A preview parks the task for a human instead of completing it. The
+            # model is still waiting, so nothing here may resume its turn.
+            from . import previews as preview_store
+            if payload.get('preview'):
+                if result.get('previews'):
+                    try:
+                        if preview_store.absorb(db, task['id'], payload, result,
+                                                audit=self.audit, actor='connector:' + asset_id):
+                            return result
+                    except preview_store.PreviewMismatch:
+                        pass
+                # A preview was required and none arrived usable: never fall
+                # through to "succeeded", which would tell the model a file was
+                # changed without a human ever seeing a diff.
+                if result.get('status') == 'succeeded':
+                    result = {**result, 'status': 'failed', 'exit_code': None,
+                              'error_code': 'PREVIEW_INVALID', 'previews': []}
             db.execute("UPDATE tasks SET state=?,result=?,updated_at=? WHERE id=?",
                        (result['status'], json.dumps(result), time.time(), task['id']))
             parent = db.execute("SELECT * FROM role_turns WHERE id=(SELECT turn_id FROM tasks WHERE id=?)", (task['id'],)).fetchone()
@@ -436,6 +453,8 @@ class ConnectorExecutor:
             return base
         info = self._connection(payload.get('asset_id'))
         run_as = payload.get('run_as')
+        if payload.get('preview'):
+            return self._run_change_preview(info, resolved, payload)
         out, err, codes = [], [], []
         exit_code, status = 0, 'succeeded'
         for index, (step, program, argv) in enumerate(resolved):
@@ -471,6 +490,70 @@ class ConnectorExecutor:
                      'stdout': '\n'.join(out)[:65536], 'stderr': '\n'.join(err)[:65536],
                      'error_code': '; '.join(codes)[:300] or None})
         return base
+
+    def _run_change_preview(self, info, resolved, payload):
+        """Read the file(s) and return diffs; write nothing.
+
+        Only file steps are examined. The rest of the change set is reported as
+        ``previewed`` without running: a reload or restart must not execute
+        before the edit it depends on has been approved.
+        """
+        from . import filepatch
+        result = {'claim_id': None, 'exit_code': 0, 'stdout': '', 'stderr': '',
+                  'error_code': None, 'output_truncated': False, 'status': 'succeeded',
+                  'previews': [], 'change_report': []}
+        if info is None:
+            result.update({'status': 'failed', 'exit_code': None, 'error_code': 'CONNECTION_NOT_CONFIGURED'})
+            return result
+        try:
+            client = _connect(info)
+        except Exception as error:
+            result.update({'status': 'failed', 'exit_code': None,
+                           'error_code': _classify_connect_error(error),
+                           'stderr': str(error)[:300] or type(error).__name__})
+            return result
+        sftp = None
+        try:
+            sftp = client.open_sftp()
+            for index, (step, program, argv) in enumerate(resolved, 1):
+                if program != '__builtin_patch__':
+                    result['change_report'].append({'step': index, 'action': step.get('action'),
+                                                    'status': 'previewed', 'exit_code': None,
+                                                    'output': 'not executed during preview'})
+                    continue
+                try:
+                    preview = filepatch.preview(sftp, step.get('params') or {})
+                except filepatch.PatchRejected as error:
+                    # The patch cannot be applied as proposed (file moved on,
+                    # context missing or ambiguous). Return the reason to the
+                    # model instead of asking a human to approve something that
+                    # will fail.
+                    result.update({'status': 'failed', 'exit_code': None,
+                                   'error_code': error.code,
+                                   'stderr': 'preview of step %d refused' % index})
+                    result['change_report'].append({'step': index, 'action': step.get('action'),
+                                                    'status': 'failed', 'exit_code': None,
+                                                    'output': error.code})
+                    return result
+                preview['step_index'] = index
+                result['previews'].append(preview)
+                result['change_report'].append({'step': index, 'action': step.get('action'),
+                                                'status': 'previewed', 'exit_code': None,
+                                                'output': 'diff +%d -%d' % (preview['added'],
+                                                                           preview['removed'])})
+            result['stdout'] = '\n'.join('[%d] %s %s' % (item['step'], item['action'], item['output'])
+                                         for item in result['change_report'])
+            return result
+        except Exception as error:
+            result.update({'status': 'failed', 'exit_code': None,
+                           'error_code': 'PATCH_SFTP_ERROR', 'stderr': type(error).__name__})
+            return result
+        finally:
+            for handle in (sftp, client):
+                try:
+                    handle.close()
+                except Exception:
+                    pass
 
     def _run_builtin(self, info, step):
         """Run a builtin file action over SFTP.

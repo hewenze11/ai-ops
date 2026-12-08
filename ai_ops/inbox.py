@@ -26,6 +26,7 @@ from fastapi import Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from .scrubbing import redact_structure
+from . import previews as previews_store
 
 
 class Decision(BaseModel):
@@ -40,7 +41,7 @@ def _approval_view(db, row):
     asset = db.execute('SELECT name FROM assets WHERE id=?', (row['asset_id'],)).fetchone()
     role = db.execute('SELECT name FROM roles WHERE id=?', (row['role_id'],)).fetchone()
     steps = payload.get('steps') or []
-    return redact_structure({
+    view = redact_structure({
         'kind': 'approval', 'task_id': row['id'], 'turn_id': row['turn_id'],
         'asset_id': row['asset_id'], 'asset_name': asset['name'] if asset else None,
         'role_id': row['role_id'], 'role_name': role['name'] if role else None,
@@ -59,6 +60,13 @@ def _approval_view(db, row):
         # is never empty for an old-style approval.
         'command': payload.get('command') if not steps else None,
     })
+    # The diff is attached AFTER redaction on purpose. It is the thing the human
+    # is being asked to judge: masking a line of it (a config that holds a
+    # password) would hide the change instead of the secret, and the card is
+    # admin-only — the same person who can already open the vault. Everything
+    # else on this card keeps the normal scrubbing.
+    view['previews'] = previews_store.view(db, row['id'])
+    return view
 
 
 def _question_view(db, row):

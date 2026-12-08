@@ -177,3 +177,37 @@ def test_apply_edits_reports_which_edit_failed():
     with pytest.raises(filepatch.PatchRejected) as error:
         filepatch.apply_edits('a\n', [{'old_text': 'a', 'new_text': 'a'}])
     assert error.value.code == 'PATCH_NO_CHANGE'
+
+
+def test_preview_shows_the_change_and_writes_nothing():
+    sftp = FakeSFTP({'/etc/nginx/app.conf': BODY})
+    preview = filepatch.preview(sftp, params())
+    assert '-worker_processes 1;' in preview['diff']
+    assert '+worker_processes 4;' in preview['diff']
+    assert (preview['added'], preview['removed']) == (1, 1)
+    assert preview['file_mode'] == '0644'
+    assert preview['file_size'] == len(BODY)
+    assert sftp.files['/etc/nginx/app.conf'] == BODY
+    assert len(sftp.renames) == 0
+    assert not [name for name in sftp.files if name.startswith(filepatch.BACKUP_DIR)]
+
+
+def test_preview_and_apply_agree_on_the_result_hash():
+    # A preview that approves cleanly and an apply that produces different bytes
+    # would make the approval meaningless. Same edits, same hash.
+    sftp = FakeSFTP({'/etc/nginx/app.conf': BODY})
+    preview = filepatch.preview(sftp, params())
+    filepatch.apply(sftp, params())
+    written = sftp.files['/etc/nginx/app.conf']
+    assert hashlib.sha256(written).hexdigest() == preview['result_sha256']
+
+
+def test_preview_refuses_what_apply_would_refuse():
+    sftp = FakeSFTP({'/etc/nginx/app.conf': BODY})
+    sftp.files['/etc/nginx/app.conf'] = b'worker_processes 2;\n'
+    with pytest.raises(filepatch.PatchRejected) as error:
+        filepatch.preview(sftp, params())
+    assert error.value.code == 'PATCH_BASE_MISMATCH'
+    with pytest.raises(filepatch.PatchRejected) as error:
+        filepatch.preview(FakeSFTP({}), params())
+    assert error.value.code == 'PATCH_TARGET_MISSING'

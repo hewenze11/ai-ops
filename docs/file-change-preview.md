@@ -207,8 +207,7 @@ Agent（`projects/ai-ops-agent`）：
 ## 10. 实施分期（每期独立可验收）
 
 1. ✅ **动作与执行**（2026-12-08 完成）：`file.patch` 定义 + 两条执行路径 + 单测 + 真机验证
-2. **预览闸门**：`previewing` 状态 + 主机端 diff + `task_previews` + 卡片字段 + 审计事件
-   `change.previewed`
+2. ✅ **预览闸门**（2026-12-08 完成）：`previewing` 状态 + 主机端 diff + `task_previews` + 卡片字段 + 审计事件 `change.previewed`
 3. **前端 diff 卡片**（Opus）
 4. **回滚**：`file.restore`（从备份恢复，同样走 patch 审批）
 
@@ -254,3 +253,48 @@ Agent（`projects/ai-ops-agent`）：
 - 两条路径都还没有“以 `run_as` 账号身份写文件”：SSH 侧靠事后还原 owner/mode 兜住，
   Agent 侧以 Agent 进程身份写。真正的做法是 Agent 侧用子进程降权写、SSH 侧用
   `sudo -n -u <run_as>` 装临时文件；留到阶段 2 一起处理，因为那时本来就要动写路径。
+
+
+
+## 13. 阶段 2 实施记录（2026-12-08）
+
+改了什么：
+
+- `ai_ops/previews.py`（新）：`task_previews` 表迁移、`needs_preview()`、
+  `absorb()`（校验预览与 payload 逐字段一致 → 落库 → 任务转 `awaiting_approval`
+  → 审计 `change.previewed`）、`view()`（卡片字段）、`clamp()`（512KB / 5000 行封顶）。
+- `app.py`：`Result` 增加 `previews` 字段；`report_result` 在预览回执时吸收而不结算；
+  预览任务报「成功但没有 diff」→ 409；预览与提案不符 → 409 `Preview does not match`；
+  `claim` 允许领取 `previewing`，busy 集合加入 `previewing`；`approve` 清空 `result`
+  并把 `previewed` 记进审计（只在为真时出现，保持既有事件形状）。
+- `turns.py`：含 `file.patch` 的变更集建任务时 `state='previewing'`、`payload.preview=True`
+  （`propose_change` 与 `start_task` 两条路径都覆盖）。
+- `connector_ssh.py`：`_run_change` 预览分支（`_run_change_preview`）；`run()` 里
+  预览不结算、且「该有预览却没有」强制判失败（`PREVIEW_INVALID`），不会把
+  「模型以为改了文件」当成成功。
+- `filepatch.py`：`preview()` 与 `apply()` 共用 `apply_edits`，保证「预览说能应用」
+  与「应用」不会出现分歧。
+- Agent `changes.py`：`preview_patch()` / `_preview_run()`；非文件步骤一律标
+  `previewed` 不执行（否则 reload 会跑在未批准的改动前面）。
+- `inbox.py`：卡片新增 `previews`，并且**在脱敏之后附加**：diff 是让人判断的对象，
+  把其中一行（配置里的密码）打码等于把改动藏起来；卡片本身是 admin-only。
+
+三个判断，写下来免得以后被"优化"掉：
+
+1. **没有单独加 `preview_sha256`。** 结果内容 = 哈希过的 edits 作用在哈希校验过的
+   base 内容上，是确定函数；再加一层哈希只是重复。真正防篡位的是 base 校验。
+2. **预览失败不建卡片。** base 不匹配、上下文缺失/歧义都直接回给模型（它重新读文件再来），
+   人不需要审一个注定失败的补丁。
+3. **同一变更集里非文件步骤在预览阶段不执行。** "先改配置再 reload" 必须整体批准后
+   才按顺序跑。
+
+验证：
+
+- 后端全量 `787 passed`（本地 330s）；Agent 全量 `148 passed, 35 skipped`。
+- 新增测试：`tests/test_previews.py`（9）、`filepatch.preview`（3）、
+  `connector_ssh` 预览路由（2）、Agent 预览（4）。
+- 真机（8.140.32.209）预览 7/7：diff 由真实文件算出、预览不动文件、预览的
+  `result_sha256` 与随后 apply 落盘的字节哈希一致、陈旧 base 拒绝。
+
+还没做：前端 diff 卡片（第 3 期，交 Opus）；`file.write` 对已存在文件走同一闸门；
+回滚 `file.restore`。

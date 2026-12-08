@@ -254,3 +254,68 @@ def test_builtin_file_write_is_named_not_obscure():
     assert result['error_code'] == 'CONNECTION_NOT_CONFIGURED'
     result = executor._run_builtin({'host': 'x'}, {'program': '__builtin_write__', 'params': {}})
     assert result['error_code'].startswith('BUILTIN_NOT_SUPPORTED_OVER_SSH')
+
+
+def test_a_preview_run_reads_files_and_executes_nothing(monkeypatch):
+    """Preview must not run the reload/restart steps of the same change set."""
+    import hashlib
+    from ai_ops import actions, connector_ssh
+    from test_filepatch import FakeSFTP
+
+    body = b'worker_processes 1;\n'
+    steps = [actions.expand('service.reload', {'unit': 'nginx'}),
+             actions.expand('file.patch', {
+                 'path': '/etc/nginx/app.conf',
+                 'base_sha256': hashlib.sha256(body).hexdigest(),
+                 'edits': [{'old_text': 'worker_processes 1;',
+                            'new_text': 'worker_processes 4;'}]})]
+    payload = {'asset_id': 'ssh-host', 'run_as': 'root', 'steps': steps, 'preview': True,
+               'approval': {'payload_sha256': actions.payload_hash(steps, 'ssh-host', 'root')}}
+
+    class FakeClient:
+        def open_sftp(self):
+            return FakeSFTP({'/etc/nginx/app.conf': body})
+
+        def close(self):
+            pass
+
+    executor = connector_ssh.ConnectorExecutor.__new__(connector_ssh.ConnectorExecutor)
+    executor._connection = lambda asset_id: {'host': '127.0.0.1'}
+    monkeypatch.setattr(connector_ssh, '_connect', lambda info: FakeClient())
+    monkeypatch.setattr(executor, '_execute',
+                        lambda *a, **k: pytest.fail('a preview must not execute a step'))
+
+    result = executor._run_change(payload, None)
+    assert result['status'] == 'succeeded'
+    assert [item['status'] for item in result['change_report']] == ['previewed', 'previewed']
+    assert result['previews'][0]['step_index'] == 2
+    assert '+worker_processes 4;' in result['previews'][0]['diff']
+
+
+def test_a_preview_that_cannot_be_computed_is_a_failure_not_a_no_op(monkeypatch):
+    import hashlib
+    from ai_ops import actions, connector_ssh
+    from test_filepatch import FakeSFTP
+
+    body = b'worker_processes 1;\n'
+    step = actions.expand('file.patch', {
+        'path': '/etc/nginx/app.conf',
+        'base_sha256': hashlib.sha256(b'other content\n').hexdigest(),
+        'edits': [{'old_text': 'worker_processes 1;', 'new_text': 'worker_processes 4;'}]})
+    payload = {'asset_id': 'ssh-host', 'run_as': 'root', 'steps': [step], 'preview': True,
+               'approval': {'payload_sha256': actions.payload_hash([step], 'ssh-host', 'root')}}
+
+    class FakeClient:
+        def open_sftp(self):
+            return FakeSFTP({'/etc/nginx/app.conf': body})
+
+        def close(self):
+            pass
+
+    executor = connector_ssh.ConnectorExecutor.__new__(connector_ssh.ConnectorExecutor)
+    executor._connection = lambda asset_id: {'host': '127.0.0.1'}
+    monkeypatch.setattr(connector_ssh, '_connect', lambda info: FakeClient())
+    result = executor._run_change(payload, None)
+    assert result['status'] == 'failed'
+    assert result['error_code'] == 'PATCH_BASE_MISMATCH'
+    assert result['previews'] == []

@@ -130,6 +130,9 @@ class Result(StrictModel):
     # needs to read. It is never used to decide whether something succeeded —
     # an Agent claiming success cannot override a failing exit_code.
     change_report: list[dict] = Field(default_factory=list, max_length=MAX_ACTIONS)
+    # ``file.patch`` previews: one entry per previewed file step, computed by
+    # the host from the real file. Phase 2 of docs/file-change-preview.md.
+    previews: list[dict] = Field(default_factory=list, max_length=MAX_ACTIONS)
     # Handles the Agent registered while running this task (§42). Ids and names
     # only: a value in this field would be a leak, and the field is unknown to
     # the model, which sees a short notice instead.
@@ -142,7 +145,7 @@ class Result(StrictModel):
         # An Agent may not report a multi-step change as globally succeeded while
         # its own per-step report shows a failure.
         if self.status == "succeeded" and any(
-                isinstance(step, dict) and step.get("status") not in (None, "succeeded")
+                isinstance(step, dict) and step.get("status") not in (None, "succeeded", "previewed")
                 for step in self.change_report):
             raise ValueError("succeeded contradicts a failed step in change_report")
         return self
@@ -265,6 +268,9 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
         _fanout.migrate(db)
         from . import waiting as _waiting
         _waiting.migrate(db)
+        # File-change previews (docs/file-change-preview.md, phase 2).
+        from . import previews as _previews
+        _previews.migrate(db)
         # Do not repeat a provider call whose response was lost during a crash.
         interrupted = db.execute("SELECT id FROM role_turns WHERE state IN ('calling','tool_calling')").fetchall()
         for row in interrupted:
@@ -598,10 +604,18 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
     def approve(task_id: str, body: dict | None = None):
         note = str((body or {}).get('reason') or '')[:2000]
         with transaction() as db:
-            changed = db.execute("UPDATE tasks SET state='queued',updated_at=? WHERE id=? AND state='awaiting_approval'", (time.time(), task_id)).rowcount
+            changed = db.execute("UPDATE tasks SET state='queued',result=NULL,updated_at=? "
+                                 "WHERE id=? AND state='awaiting_approval'", (time.time(), task_id)).rowcount
             if not changed:
                 raise HTTPException(409, "Task is not awaiting approval")
-            audit(db, "task.approved", task_id, "admin", {'reason': note} if note else {})
+            # The preview result is cleared above on purpose: the column means
+            # "this task reported", and a job that has not run yet has not.
+            previewed = db.execute('SELECT 1 FROM task_previews WHERE task_id=? LIMIT 1',
+                                   (task_id,)).fetchone() is not None
+            details = {'reason': note} if note else {}
+            if previewed:
+                details['previewed'] = True
+            audit(db, "task.approved", task_id, "admin", details)
         return {"state": "queued"}
 
     @app.post("/api/v1/tasks/{task_id}/cancel", dependencies=[Depends(admin)])
@@ -647,11 +661,11 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
             # Approvals and writes keep the old rule untouched -- a turn still
             # has exactly one unfinished write intent at a time.
             row = db.execute("""SELECT t.* FROM tasks t JOIN role_turns rt ON rt.id=t.turn_id
-                WHERE t.state='queued' AND t.asset_id=? AND rt.state IN ('waiting_tool','waiting_task')
+                WHERE t.state IN ('queued','previewing') AND t.asset_id=? AND rt.state IN ('waiting_tool','waiting_task')
                 AND NOT EXISTS (SELECT 1 FROM role_turns p WHERE p.role_id=rt.role_id AND p.seq<rt.seq
                   AND p.state NOT IN ('completed','failed','cancelled'))
                 AND NOT EXISTS (SELECT 1 FROM tasks prior WHERE prior.turn_id=t.turn_id AND prior.seq<t.seq
-                  AND prior.state IN ('queued','awaiting_approval','claimed','unknown')
+                  AND prior.state IN ('queued','previewing','awaiting_approval','claimed','unknown')
                   AND json_extract(prior.payload,'$.kind') IS NOT 'fanout'
                   AND NOT (json_extract(t.payload,'$.kind') = 'readonly'
                            AND json_extract(prior.payload,'$.kind') = 'readonly'))
@@ -668,7 +682,7 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
                     "AND idempotency_key LIKE 'reveal:%' ORDER BY seq LIMIT 1", (asset_id,)).fetchone()
                 if reveal_row is not None:
                     busy = db.execute("SELECT 1 FROM tasks WHERE asset_id=? AND state IN "
-                                      "('awaiting_approval','claimed','unknown') LIMIT 1", (asset_id,)).fetchone()
+                                      "('previewing','awaiting_approval','claimed','unknown') LIMIT 1", (asset_id,)).fetchone()
                     if busy is None:
                         row = reveal_row
             # A fan-out parent is a bookkeeping row, not work for any host: it
@@ -757,6 +771,29 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
                 raise HTTPException(409, "Task is not claimed")
             if body.status == 'cancelled' and (row['claimed_protocol'] not in ('1.1', '1.2') or row['cancel_requested_at'] is None):
                 raise HTTPException(409, 'Cancelled outcome requires an acknowledged cancellation request')
+            # A preview is not a completion: the host read the file, applied the
+            # edits in memory and returned a diff. The task parks for a human and
+            # the model keeps waiting. Absorb only when the report really carries
+            # previews; a host that refused before reading falls through and is
+            # recorded as an ordinary failure, which is what the model should see.
+            if task_payload.get('preview') and body.previews:
+                from . import previews as _previews
+                close_lease(db, task_id)
+                try:
+                    absorbed = _previews.absorb(db, task_id, task_payload, body.model_dump(),
+                                                audit=audit, actor='agent:' + asset_id)
+                except _previews.PreviewMismatch as error:
+                    # The report is not the report of this change: a preview of a
+                    # different file would put the wrong diff in front of the
+                    # approver. Refuse it; the task stays claimed and fails on
+                    # the lease, which is the honest outcome.
+                    raise HTTPException(409, 'Preview does not match the change: ' + str(error))
+                if absorbed:
+                    return {"accepted": True, "duplicate": False, "previewed": True}
+            if task_payload.get('preview') and not body.previews and body.status == 'succeeded':
+                # An Agent that says "done" without a preview is claiming the file
+                # changed while no human ever saw a diff. Refuse.
+                raise HTTPException(409, 'A preview task must report previews')
             check_archives(db, task_id, body.output_archives)
             close_lease(db, task_id)
             # A child of a fan-out reports like any other task, but the group

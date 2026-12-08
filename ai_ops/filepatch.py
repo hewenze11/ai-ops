@@ -24,6 +24,7 @@ something else.
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import posixpath
 import stat
@@ -105,6 +106,49 @@ def _backup(sftp, path, data):
     except IOError:
         pass
     return target
+
+
+def preview(sftp, params: dict) -> dict:
+    """Compute what the patch would do, without doing it.
+
+    Reads the same file, applies the same edits and the same checks as
+    ``apply`` does, and returns a unified diff instead of writing. A preview
+    that says "this applies cleanly" and an apply that then fails would be the
+    worst possible pair, so both share ``apply_edits``.
+    """
+    path = params.get('path')
+    if not isinstance(path, str) or not path.startswith('/'):
+        raise PatchRejected('PATCH_PATH_INVALID')
+    try:
+        attributes = sftp.lstat(path)
+    except IOError:
+        raise PatchRejected('PATCH_TARGET_MISSING')
+    if stat.S_ISLNK(attributes.st_mode):
+        raise PatchRejected('PATCH_SYMLINK')
+    if not stat.S_ISREG(attributes.st_mode):
+        raise PatchRejected('PATCH_TARGET_NOT_FILE')
+    data = _read(sftp, path)
+    if hashlib.sha256(data).hexdigest() != params.get('base_sha256'):
+        raise PatchRejected('PATCH_BASE_MISMATCH')
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        raise PatchRejected('PATCH_NOT_UTF8')
+    patched = apply_edits(text, params.get('edits'))
+    diff, added, removed = _diff(path, text, patched)
+    return {'path': path, 'base_sha256': params.get('base_sha256'),
+            'result_sha256': hashlib.sha256(patched.encode('utf-8')).hexdigest(),
+            'diff': diff, 'added': added, 'removed': removed,
+            'file_mode': '%04o' % stat.S_IMODE(attributes.st_mode),
+            'file_size': len(data), 'truncated': False}
+
+
+def _diff(path, before, after):
+    lines = list(difflib.unified_diff(before.splitlines(True), after.splitlines(True),
+                                      fromfile='a' + path, tofile='b' + path, n=3))
+    added = sum(1 for line in lines if line.startswith('+') and not line.startswith('+++'))
+    removed = sum(1 for line in lines if line.startswith('-') and not line.startswith('---'))
+    return ''.join(lines), added, removed
 
 
 def apply(sftp, params: dict) -> dict:

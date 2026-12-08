@@ -1,0 +1,179 @@
+"""file.patch over SFTP: the control-plane side of docs/file-change-preview.md.
+
+The fake below is a deliberate simplification: it keeps bytes and attributes in
+dicts and models the three operations the code relies on (open/write,
+posix_rename, chmod/chown). Anything more would test paramiko, not our rules.
+"""
+import hashlib
+import io
+import stat
+
+import pytest
+
+from ai_ops import filepatch
+
+
+class FakeHandle(io.BytesIO):
+    def __init__(self, sftp, path, mode):
+        self._sftp, self._path, self._mode = sftp, path, mode
+        super().__init__(sftp.files.get(path, b'') if 'r' in mode else b'')
+
+    def flush(self):
+        self._sftp.files[self._path] = self.getvalue()
+
+    def close(self):
+        if 'w' in self._mode:
+            self._sftp.files[self._path] = self.getvalue()
+        super().close()
+
+    def __exit__(self, *args):
+        self.close()
+
+
+class FakeSFTP:
+    def __init__(self, files=None, attrs=None):
+        self.files = dict(files or {})
+        self.attrs = dict(attrs or {})
+        self.dirs = set()
+        self.renames = []
+
+    def lstat(self, path):
+        return self._attrs(path)
+
+    def stat(self, path):
+        if path in self.dirs:
+            return stat_result(0o40700, 0, 0)
+        return self._attrs(path)
+
+    def _attrs(self, path):
+        if path not in self.files:
+            raise IOError('No such file')
+        return self.attrs.get(path, stat_result(0o100644, 0, 0))
+
+    def open(self, path, mode):
+        if 'r' in mode and path not in self.files:
+            raise IOError('No such file')
+        return FakeHandle(self, path, mode)
+
+    def mkdir(self, path):
+        self.dirs.add(path)
+
+    def chmod(self, path, mode):
+        if path not in self.files:
+            raise IOError('No such file')
+        current = self.attrs.get(path, stat_result(0o100644, 0, 0))
+        self.attrs[path] = stat_result((current.st_mode & 0o170000) | mode,
+                                       current.st_uid, current.st_gid)
+
+    def chown(self, path, uid, gid):
+        if path not in self.files:
+            raise IOError('No such file')
+        current = self.attrs.get(path, stat_result(0o100644, 0, 0))
+        self.attrs[path] = stat_result(current.st_mode, uid, gid)
+
+    def remove(self, path):
+        self.files.pop(path, None)
+
+    def posix_rename(self, source, target):
+        if source not in self.files:
+            raise IOError('No such file')
+        self.files[target] = self.files[source]
+        self.attrs[target] = self.attrs.get(source, stat_result(0o100644, 0, 0))
+        self.renames.append((source, target))
+        self.files.pop(source, None)
+
+
+def stat_result(mode, uid, gid):
+    class _Attrs:
+        st_mode = mode
+        st_uid = uid
+        st_gid = gid
+    return _Attrs()
+
+
+BODY = b'worker_processes 1;\nkeepalive 10;\n'
+
+
+def params(edits=None, base=None):
+    return {'path': '/etc/nginx/app.conf',
+            'base_sha256': base or hashlib.sha256(BODY).hexdigest(),
+            'edits': edits or [{'old_text': 'worker_processes 1;',
+                                'new_text': 'worker_processes 4;'}]}
+
+
+def test_patch_replaces_the_snippet_and_restores_attributes():
+    sftp = FakeSFTP({'/etc/nginx/app.conf': BODY},
+                    {'/etc/nginx/app.conf': stat_result(stat.S_IFREG | 0o640, 1001, 1002)})
+    report = filepatch.apply(sftp, params())
+    assert report['status'] == 'succeeded', report
+    assert sftp.files['/etc/nginx/app.conf'] == b'worker_processes 4;\nkeepalive 10;\n'
+    kept = sftp.attrs['/etc/nginx/app.conf']
+    assert stat.S_IMODE(kept.st_mode) == 0o640
+    assert (kept.st_uid, kept.st_gid) == (1001, 1002)
+    # The rename is atomic: the temp file no longer exists beside the target.
+    assert [name for name in sftp.files if name.endswith('.tmp')] == []
+
+
+def test_patch_keeps_the_replaced_content_as_a_backup():
+    sftp = FakeSFTP({'/etc/nginx/app.conf': BODY})
+    report = filepatch.apply(sftp, params())
+    backups = [name for name in sftp.files if name.startswith(filepatch.BACKUP_DIR)]
+    assert len(backups) == 1
+    assert sftp.files[backups[0]] == BODY
+    assert stat.S_IMODE(sftp.attrs[backups[0]].st_mode) == 0o600
+    assert 'backup' in report['stdout']
+
+
+def test_patch_refuses_when_the_file_changed_after_approval():
+    sftp = FakeSFTP({'/etc/nginx/app.conf': BODY})
+    sftp.files['/etc/nginx/app.conf'] = b'worker_processes 2;\n'
+    report = filepatch.apply(sftp, params())
+    assert report['status'] == 'failed'
+    assert report['error_code'] == 'PATCH_BASE_MISMATCH'
+    assert sftp.files['/etc/nginx/app.conf'] == b'worker_processes 2;\n'
+    assert not [name for name in sftp.files if name.startswith(filepatch.BACKUP_DIR)]
+
+
+def test_patch_refuses_ambiguous_context():
+    body = b'listen 80;\nlisten 80;\n'
+    sftp = FakeSFTP({'/etc/nginx/app.conf': body})
+    report = filepatch.apply(sftp, params(
+        base=hashlib.sha256(body).hexdigest(),
+        edits=[{'old_text': 'listen 80;', 'new_text': 'listen 8080;'}]))
+    assert report['error_code'] == 'PATCH_CONTEXT_AMBIGUOUS:1'
+    assert sftp.files['/etc/nginx/app.conf'] == body
+
+
+def test_patch_refuses_a_symlink_binary_or_missing_target():
+    symlink = FakeSFTP({'/etc/nginx/app.conf': BODY},
+                       {'/etc/nginx/app.conf': stat_result(stat.S_IFLNK | 0o777, 0, 0)})
+    assert filepatch.apply(symlink, params())['error_code'] == 'PATCH_SYMLINK'
+
+    binary = FakeSFTP({'/etc/nginx/app.conf': b'\x00\x01binary'})
+    report = filepatch.apply(binary, params(
+        base=hashlib.sha256(b'\x00\x01binary').hexdigest()))
+    assert report['error_code'] == 'PATCH_BINARY_FILE'
+
+    missing = FakeSFTP({})
+    assert filepatch.apply(missing, params())['error_code'] == 'PATCH_TARGET_MISSING'
+
+
+def test_patch_leaves_nothing_behind_when_attributes_cannot_be_restored():
+    # A config owned by a service account must not come back as root: if the
+    # ownership cannot be restored, the write is abandoned, not accepted.
+    sftp = FakeSFTP({'/etc/nginx/app.conf': BODY})
+    sftp.chown = lambda path, uid, gid: (_ for _ in ()).throw(IOError('permission denied'))
+    report = filepatch.apply(sftp, params())
+    assert report['error_code'].startswith('PATCH_ATTRS_NOT_RESTORED')
+    assert sftp.files['/etc/nginx/app.conf'] == BODY
+    assert [name for name in sftp.files if '.aiops-' in name] == []
+
+
+def test_apply_edits_reports_which_edit_failed():
+    with pytest.raises(filepatch.PatchRejected) as error:
+        filepatch.apply_edits('a\n', [{'old_text': 'a', 'new_text': 'b'},
+                                      {'old_text': 'zzz', 'new_text': 'y'}])
+    assert error.value.code == 'PATCH_CONTEXT_NOT_FOUND:2'
+    with pytest.raises(filepatch.PatchRejected) as error:
+        filepatch.apply_edits('a\n', [{'old_text': 'a', 'new_text': 'a'}])
+    assert error.value.code == 'PATCH_NO_CHANGE'

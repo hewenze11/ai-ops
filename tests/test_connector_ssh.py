@@ -209,3 +209,48 @@ def _audit_for(path):
         db.execute("INSERT INTO audit(event,entity_id,actor,details,created_at) VALUES(?,?,?,?,?)",
                    (event, entity_id, actor, json.dumps(details, ensure_ascii=False), time.time()))
     return audit
+
+
+def test_builtin_patch_never_becomes_a_remote_command_line(monkeypatch):
+    """A file body must not travel as argv: the patch goes over SFTP.
+
+    The regression this guards against is subtle: ``__builtin_patch__`` is not
+    an absolute path, so the old code path raised PROGRAM_NOT_ABSOLUTE only by
+    luck. If someone later "fixes" that by quoting it into the command line,
+    this test fails.
+    """
+    import hashlib
+    from ai_ops import actions, connector_kinds, connector_ssh
+
+    body = b'worker_processes 1;\n'
+    step = actions.expand('file.patch', {
+        'path': '/etc/nginx/app.conf',
+        'base_sha256': hashlib.sha256(body).hexdigest(),
+        'edits': [{'old_text': 'worker_processes 1;', 'new_text': 'worker_processes 4;'}]})
+    payload = {'asset_id': 'ssh-host', 'run_as': 'root', 'steps': [step],
+               'approval': {'payload_sha256': actions.payload_hash([step], 'ssh-host', 'root')}}
+
+    executor = connector_ssh.ConnectorExecutor.__new__(connector_ssh.ConnectorExecutor)
+    executor._connection = lambda asset_id: {'host': '127.0.0.1'}
+    called = {}
+
+    def fake_builtin(info, step_):
+        called['action'] = step_['action']
+        return {'status': 'succeeded', 'exit_code': 0, 'stdout': 'patched', 'stderr': '',
+                'error_code': None, 'output_truncated': False}
+
+    monkeypatch.setattr(executor, '_run_builtin', fake_builtin)
+    monkeypatch.setattr(connector_kinds, 'remote_command',
+                        lambda *a, **k: pytest.fail('a builtin must not build a remote command'))
+    result = executor._run_change(payload, None)
+    assert result['status'] == 'succeeded'
+    assert called['action'] == 'file.patch'
+
+
+def test_builtin_file_write_is_named_not_obscure():
+    from ai_ops import connector_ssh
+    executor = connector_ssh.ConnectorExecutor.__new__(connector_ssh.ConnectorExecutor)
+    result = executor._run_builtin(None, {'program': '__builtin_write__', 'params': {}})
+    assert result['error_code'] == 'CONNECTION_NOT_CONFIGURED'
+    result = executor._run_builtin({'host': 'x'}, {'program': '__builtin_write__', 'params': {}})
+    assert result['error_code'].startswith('BUILTIN_NOT_SUPPORTED_OVER_SSH')

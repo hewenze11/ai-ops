@@ -177,7 +177,7 @@ CREATE TABLE task_previews(
 - **同一路径并发**：两个待批 patch 同路径 → 后批的一个在应用时 base 不匹配而失败，
   这是正确行为（不排队，避免"批的是什么"漂移）。
 - **文件不存在**：`file.write` 新建可以；`file.patch` 要求文件存在。
-- **权限**：沿用 `run_as` 账号身份写，写不进去就是权限错误，不回退 root。
+- **权限**：SSH 资产走 SFTP，写入用连接器登录账号（通常是 root），**写完把原文件的 owner/group/mode 还原**；Agent 资产由 Agent 进程身份写。两侧都还没有“以 `run_as` 身份写”——这是既有行为（旧 `file.write` 一样），单独列在“未完成”里。
 
 ## 9. 代码改动清单
 
@@ -206,12 +206,11 @@ Agent（`projects/ai-ops-agent`）：
 
 ## 10. 实施分期（每期独立可验收）
 
-1. **动作与执行**：`file.patch` 定义 + Agent 端应用/校验/备份 + 单测（不动状态机，
-   先用 `direct` 手动验证真机写文件）。
+1. ✅ **动作与执行**（2026-12-08 完成）：`file.patch` 定义 + 两条执行路径 + 单测 + 真机验证
 2. **预览闸门**：`previewing` 状态 + 主机端 diff + `task_previews` + 卡片字段 + 审计事件
-   `change.previewed`。
-3. **前端 diff 卡片**（Opus）。
-4. **回滚**：`file.restore`（从备份恢复，同样走 patch 审批）。
+   `change.previewed`
+3. **前端 diff 卡片**（Opus）
+4. **回滚**：`file.restore`（从备份恢复，同样走 patch 审批）
 
 预计：第 1 期约 250 行 + 12 个测试；第 2 期约 350 行 + 15 个测试。
 
@@ -221,3 +220,37 @@ Agent（`projects/ai-ops-agent`）：
 不采用。省下的是一次往返，代价是审批人看到的是模型口述的"原文"，模型可以把危险
 改动包装成无害的样子，而这正是本设计要消除的信任点。只保留一个例外：`file.write`
 新建文件时没有原文件，本来就不存在 diff。
+
+
+## 12. 阶段 1 实施记录（2026-12-08）
+
+改了什么：
+
+- 控制面 `ai_ops/actions.py`：`file.patch`（`params = path / base_sha256 / edits`，
+  `auto_approvable=False`）；`_check_param` 新增 `sha256`、`edits` 两种类型；上限
+  `MAX_EDITS=20`、单条改动 256KB。
+- 控制面 `ai_ops/filepatch.py`（新）：SFTP 上的 apply —— 校验 sha、逐条唯一匹配、
+  备份、保留 owner/mode、`posix_rename` 原子替换。属性还原失败就放弃这次写入，
+  不把 root 拥有的配置留在服务账号该有的位置上。
+- 控制面 `ai_ops/connector_ssh.py`：`_run_change` 遇到 `__builtin_*` 走
+  `_run_builtin`（SFTP），不再拼远程命令行；`file.write`/`file.append` 在 SSH 资产上
+  明确返回 `BUILTIN_NOT_SUPPORTED_OVER_SSH`（它们本来就跑不了，只是以前的错很隐晦）。
+- Agent `ai_ops_agent/changes.py`：`BUILDERS['file.patch']`、参数校验、`_patch`
+  （base 校验 → 唯一匹配 → 备份到 `BACKUP_ROOT` → 字节级原子写，
+  CRLF 不被改写）、`NEVER_AUTO` 增补。
+- 测试：控制面 `tests/test_actions.py`（+6）、`tests/test_filepatch.py`（新，7）、
+  `tests/test_connector_ssh.py`（+2）；Agent `tests/test_changes.py`（+11）、
+  `tests/test_cross_repo_parity.py`（+13，新增两边的动作表一致性校验）。
+
+验证：
+
+- 后端全量 `774 passed`（本地，321s）；Agent 全量 `144 passed, 35 skipped`。
+- 真机（8.140.32.209）`filepatch` 8/8：内容替换、mode 0640 还原、owner 1001 还原、
+  备份 0600 且内容为原件、陈旧 base 拒绝、歧义上下文拒绝。
+
+两个已知边界（不是缺陷，是尚未做的部分）：
+
+- SSH 资产上只能 patch，不能新建文件（`file.write` 未在 SSH 侧实现）。
+- 两条路径都还没有“以 `run_as` 账号身份写文件”：SSH 侧靠事后还原 owner/mode 兜住，
+  Agent 侧以 Agent 进程身份写。真正的做法是 Agent 侧用子进程降权写、SSH 侧用
+  `sudo -n -u <run_as>` 装临时文件；留到阶段 2 一起处理，因为那时本来就要动写路径。

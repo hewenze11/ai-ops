@@ -83,6 +83,19 @@ ACTIONS: dict[str, dict] = {
         'build': lambda p: [p['path']],
         'identity': lambda p: 'file:' + p['path'],
     },
+    # The write a model should use for an existing file (docs/file-change-preview.md).
+    # It carries edits, not the whole body, and names the content it was written
+    # against: the Agent refuses to apply when the file no longer has that
+    # content, and refuses an edit whose context is missing or not unique.
+    'file.patch': {
+        'summary': 'Replace named snippets inside an existing file',
+        'risk': 'high',
+        'auto_approvable': False,
+        'program': '__builtin_patch__',
+        'params': {'path': 'path', 'base_sha256': 'sha256', 'edits': 'edits'},
+        'build': lambda p: [p['path']],
+        'identity': lambda p: 'file:' + p['path'],
+    },
     'log.rotate': {
         'summary': 'Truncate a log file that is safe to truncate',
         'risk': 'low',
@@ -139,6 +152,12 @@ K8S_KIND = re.compile(r'^(deployment|statefulset|daemonset)$')
 # A change set is capped so one model step cannot queue an unbounded batch.
 MAX_ACTIONS = 10
 MAX_OUTPUT = 2000
+# One patch stays small enough that a human can read it and the Agent can hold
+# both copies in memory. A bigger rewrite is a different operation, not a
+# bigger number.
+MAX_EDITS = 20
+MAX_EDIT_BYTES = 256 * 1024
+SHA256 = re.compile(r'^[0-9a-f]{64}$')
 
 
 class ChangeRejected(ValueError):
@@ -171,6 +190,13 @@ def _check_param(kind, value, field):
         if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 365:
             raise ChangeRejected('INT_INVALID:' + field)
         return value
+    if kind == 'sha256':
+        value = _check_text(value, 64, field)
+        if not SHA256.match(value):
+            raise ChangeRejected('SHA256_INVALID:' + field)
+        return value
+    if kind == 'edits':
+        return _check_edits(value, field)
     if kind == 'text':
         return _check_text(value, 1024 * 1024, field)
     if kind == 'shell':
@@ -191,6 +217,32 @@ def _check_param(kind, value, field):
             raise ChangeRejected('K8S_NAMESPACE_INVALID:' + field)
         return value
     raise ChangeRejected('PARAM_KIND_UNKNOWN:' + field)
+
+
+def _check_edits(value, field):
+    """A patch is a list of exact-context replacements, validated on shape only.
+
+    Whether the context exists, and whether it is unique, cannot be answered
+    here: the file lives on the managed host. The Agent decides that, and the
+    same rules are repeated there (two independent checks, as everywhere else
+    on this path).
+    """
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_EDITS:
+        raise ChangeRejected('EDITS_SIZE:' + field)
+    clean = []
+    for index, item in enumerate(value):
+        label = '%s[%d]' % (field, index)
+        if not isinstance(item, dict) or set(item) != {'old_text', 'new_text'}:
+            raise ChangeRejected('EDIT_SHAPE:' + label)
+        old, new = item['old_text'], item['new_text']
+        if not isinstance(old, str) or not isinstance(new, str):
+            raise ChangeRejected('EDIT_NOT_TEXT:' + label)
+        if not old or '\x00' in old or '\x00' in new:
+            raise ChangeRejected('EDIT_CONTEXT_INVALID:' + label)
+        if len(old.encode()) > MAX_EDIT_BYTES or len(new.encode()) > MAX_EDIT_BYTES:
+            raise ChangeRejected('EDIT_TOO_LARGE:' + label)
+        clean.append({'old_text': old, 'new_text': new})
+    return clean
 
 
 def expand(action: str, params: dict) -> dict:

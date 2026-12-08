@@ -1,0 +1,178 @@
+"""Apply a ``file.patch`` on a host the control plane reaches over SFTP.
+
+Two execution paths exist for a change set: the standalone Agent (``changes.py``
+in the agent repo) and this connector's SSH worker. Both must implement
+``file.patch`` with the same rules, because which one runs is a property of how
+the host was registered, not of what the model asked for.
+
+Rules, in order — each one exists because skipping it would let the write land
+somewhere the approver never saw:
+
+1. the file must hash to ``base_sha256`` (the content the human approved
+   against). Somebody else's edit after approval is not ours to overwrite;
+2. every ``old_text`` must occur exactly once: zero matches means the file
+   moved on, several mean "replace this" is ambiguous and the edit could land
+   in the wrong place;
+3. the original is copied aside before the atomic replace, so a bad write has
+   a way back;
+4. the replacement keeps the original owner, group and mode — a config owned
+   by a service account must not come back as root.
+
+SFTP is used rather than a shell command on purpose: there is no quoting layer
+between here and the file, so nothing in a path or a snippet can re-parse as
+something else.
+"""
+from __future__ import annotations
+
+import hashlib
+import posixpath
+import stat
+import time
+
+MAX_PATCH_BYTES = 8 * 1024 * 1024
+MAX_EDITS = 20
+MAX_EDIT_BYTES = 256 * 1024
+BACKUP_DIR = '/var/lib/ai-ops/backups/files'
+
+
+class PatchRejected(Exception):
+    """The patch cannot be applied as approved. ``code`` is machine-readable."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def apply_edits(text: str, edits: list[dict]) -> str:
+    """Replace each snippet once, refusing missing or ambiguous context."""
+    if not isinstance(edits, list) or not 1 <= len(edits) <= MAX_EDITS:
+        raise PatchRejected('PATCH_EDITS_INVALID')
+    result = text
+    for index, edit in enumerate(edits, 1):
+        if not isinstance(edit, dict):
+            raise PatchRejected('PATCH_EDITS_INVALID')
+        old, new = edit.get('old_text'), edit.get('new_text')
+        if not isinstance(old, str) or not isinstance(new, str) or not old or '\x00' in old:
+            raise PatchRejected('PATCH_EDITS_INVALID')
+        if len(old.encode()) > MAX_EDIT_BYTES or len(new.encode()) > MAX_EDIT_BYTES:
+            raise PatchRejected('PATCH_EDITS_INVALID')
+        count = result.count(old)
+        if count == 0:
+            raise PatchRejected('PATCH_CONTEXT_NOT_FOUND:%d' % index)
+        if count > 1:
+            raise PatchRejected('PATCH_CONTEXT_AMBIGUOUS:%d' % index)
+        result = result.replace(old, new, 1)
+    if result == text:
+        raise PatchRejected('PATCH_NO_CHANGE')
+    return result
+
+
+def _read(sftp, path):
+    with sftp.open(path, 'rb') as handle:
+        data = handle.read(MAX_PATCH_BYTES + 1)
+    if len(data) > MAX_PATCH_BYTES:
+        raise PatchRejected('PATCH_TARGET_TOO_LARGE')
+    if b'\x00' in data:
+        raise PatchRejected('PATCH_BINARY_FILE')
+    return data
+
+
+def _ensure_dir(sftp, path):
+    current = ''
+    for part in [p for p in path.strip('/').split('/') if p]:
+        current += '/' + part
+        try:
+            sftp.stat(current)
+        except IOError:
+            sftp.mkdir(current)
+            try:
+                sftp.chmod(current, 0o700)
+            except IOError:
+                pass
+
+
+def _backup(sftp, path, data):
+    _ensure_dir(sftp, BACKUP_DIR)
+    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+    name = '%s-%s-%s' % (stamp, hashlib.sha256(data).hexdigest()[:12],
+                         posixpath.basename(path) or 'file')
+    target = posixpath.join(BACKUP_DIR, name)
+    with sftp.open(target, 'wb') as handle:
+        handle.write(data)
+        handle.flush()
+    try:
+        sftp.chmod(target, 0o600)
+    except IOError:
+        pass
+    return target
+
+
+def apply(sftp, params: dict) -> dict:
+    """Apply one ``__builtin_patch__`` step. Never raises for a refused patch.
+
+    Returns the same receipt shape as the command executor, so the change-set
+    loop in ``connector_ssh`` treats both the same way.
+    """
+    path = params.get('path')
+    base = params.get('base_sha256')
+    report = {'status': 'failed', 'exit_code': None, 'stdout': '', 'stderr': '',
+              'error_code': None, 'output_truncated': False}
+    try:
+        if not isinstance(path, str) or not path.startswith('/'):
+            raise PatchRejected('PATCH_PATH_INVALID')
+        try:
+            attributes = sftp.lstat(path)
+        except IOError:
+            raise PatchRejected('PATCH_TARGET_MISSING')
+        if stat.S_ISLNK(attributes.st_mode):
+            # "This file" would be the link target, which nobody approved.
+            raise PatchRejected('PATCH_SYMLINK')
+        if not stat.S_ISREG(attributes.st_mode):
+            raise PatchRejected('PATCH_TARGET_NOT_FILE')
+        data = _read(sftp, path)
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != base:
+            raise PatchRejected('PATCH_BASE_MISMATCH')
+        try:
+            text = data.decode('utf-8')
+        except UnicodeDecodeError:
+            raise PatchRejected('PATCH_NOT_UTF8')
+        payload = apply_edits(text, params.get('edits')).encode('utf-8')
+
+        backup = _backup(sftp, path, data)
+        directory = posixpath.dirname(path) or '/'
+        temporary = posixpath.join(directory, '.aiops-%d.tmp' % int(time.time() * 1000 % 1000000))
+        with sftp.open(temporary, 'wb') as handle:
+            handle.write(payload)
+            handle.flush()
+        try:
+            # Restore what the original had, before it becomes the original.
+            sftp.chmod(temporary, stat.S_IMODE(attributes.st_mode))
+            sftp.chown(temporary, attributes.st_uid, attributes.st_gid)
+        except IOError as error:
+            try:
+                sftp.remove(temporary)
+            except IOError:
+                pass
+            raise PatchRejected('PATCH_ATTRS_NOT_RESTORED:%s' % type(error).__name__)
+        if not hasattr(sftp, 'posix_rename'):
+            try:
+                sftp.remove(temporary)
+            except IOError:
+                pass
+            raise PatchRejected('PATCH_ATOMIC_RENAME_UNAVAILABLE')
+        sftp.posix_rename(temporary, path)
+    except PatchRejected as error:
+        report['error_code'] = error.code
+        return report
+    except IOError as error:
+        report['error_code'] = 'PATCH_SFTP_ERROR'
+        report['stderr'] = type(error).__name__
+        return report
+    result_sha = hashlib.sha256(payload).hexdigest()
+    report.update({
+        'status': 'succeeded', 'exit_code': 0,
+        'stdout': 'patched %s: %d edit(s), %d -> %d bytes; base %s; result %s; backup %s'
+                  % (path, len(params.get('edits') or []), len(data), len(payload),
+                     str(base)[:12], result_sha[:12], backup)})
+    return report

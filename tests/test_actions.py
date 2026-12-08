@@ -218,3 +218,71 @@ def test_model_cannot_smuggle_extra_arguments_into_a_change():
     turn = client.get(f"/api/v1/turns/{turn_id}", headers=h).json()
     assert turn["state"] == "failed"
     assert turn["error_code"] == "MODEL_TOOL_AUTHORIZATION_OR_SCHEMA_REJECTED"
+
+
+# --- file.patch (docs/file-change-preview.md) -------------------------------
+
+SHA = "a" * 64
+
+
+def patch(**overrides):
+    params = {"path": "/etc/nginx/conf.d/app.conf", "base_sha256": SHA,
+              "edits": [{"old_text": "worker_processes 1;", "new_text": "worker_processes 4;"}]}
+    params.update(overrides)
+    return {"action": "file.patch", "params": params}
+
+
+def test_file_patch_carries_edits_not_the_whole_body():
+    step = expand("file.patch", patch()["params"])
+    assert step["program"] == "__builtin_patch__"
+    # The argv names the target only; the instruction travels in params, which
+    # is what the approval hash and the Agent both cover.
+    assert step["args"] == ["/etc/nginx/conf.d/app.conf"]
+    assert step["params"]["edits"][0]["new_text"] == "worker_processes 4;"
+    assert step["params"]["base_sha256"] == SHA
+    assert step["identity"] == "file:/etc/nginx/conf.d/app.conf"
+
+
+def test_file_patch_is_never_auto_approved():
+    step = expand("file.patch", patch()["params"])
+    assert step["auto_approvable"] is False
+    assert decide("direct", step) == ("approve", "DIRECT_NOT_AUTO")
+    # And it is unreachable from a trigger, which has no human in the loop.
+    verdict, code = decide("direct", step, trigger_source="alarm", trigger_actions=["file.patch"])
+    assert (verdict, code) == ("reject", "TRIGGER_ACTION_NEEDS_HUMAN")
+
+
+def test_file_patch_rejects_a_malformed_instruction():
+    with pytest.raises(ChangeRejected):
+        expand("file.patch", patch(base_sha256="A" * 64)["params"])       # not lowercase hex
+    with pytest.raises(ChangeRejected):
+        expand("file.patch", patch(base_sha256="abc")["params"])          # wrong length
+    with pytest.raises(ChangeRejected):
+        expand("file.patch", patch(edits=[])["params"])                   # nothing to do
+    with pytest.raises(ChangeRejected):
+        expand("file.patch", patch(edits=[{"old_text": "", "new_text": "x"}])["params"])
+    with pytest.raises(ChangeRejected):
+        expand("file.patch", patch(edits=[{"old_text": "a"}])["params"])
+    with pytest.raises(ChangeRejected):
+        expand("file.patch", patch(edits=[{"old_text": "a", "new_text": "b", "line": 3}])["params"])
+    with pytest.raises(ChangeRejected):
+        expand("file.patch", patch(edits=[{"old_text": "a", "new_text": "x"} for _ in range(21)])["params"])
+    with pytest.raises(ChangeRejected):
+        expand("file.patch", patch(edits="not a list")["params"])
+
+
+def test_file_patch_still_obeys_the_baseline_denied_paths():
+    for denied in ("/etc/shadow", "/etc/sudoers.d/x", "/boot/grub.cfg"):
+        with pytest.raises(ChangeRejected):
+            expand("file.patch", patch(path=denied)["params"])
+
+
+def test_file_patch_approval_covers_the_edits():
+    # The body lives only in params (the argv is the path), so the hash must
+    # change when a single character of an edit changes.
+    first = expand("file.patch", patch()["params"])
+    other = expand("file.patch", patch(edits=[{"old_text": "worker_processes 1;",
+                                               "new_text": "worker_processes 2;"}])["params"])
+    assert payload_hash([first], "web1", "ops") != payload_hash([other], "web1", "ops")
+    assert payload_hash([first], "web1", "ops") == payload_hash(
+        [expand("file.patch", patch()["params"])], "web1", "ops")

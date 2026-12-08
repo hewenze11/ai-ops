@@ -443,9 +443,15 @@ class ConnectorExecutor:
                 status, exit_code = 'cancelled', None
                 out.append('[step %d %s] cancelled before execution' % (index + 1, step.get('action')))
                 break
-            remote = connector_kinds.remote_command(program, argv, run_as=run_as)
-            result = self._execute(info, run_as, None, step.get('timeout_seconds', 120),
-                                   cancel_event, remote=remote)
+            if str(program).startswith('__builtin_'):
+                # File content never travels as a command line: the patch is
+                # applied over SFTP, where there is no quoting layer to get
+                # wrong. See filepatch.py for the rules it re-checks.
+                result = self._run_builtin(info, step)
+            else:
+                remote = connector_kinds.remote_command(program, argv, run_as=run_as)
+                result = self._execute(info, run_as, None, step.get('timeout_seconds', 120),
+                                       cancel_event, remote=remote)
             out.append('[step %d %s] %s' % (index + 1, step.get('action'),
                                             result.get('stdout') or ''))
             if result.get('stderr'):
@@ -465,6 +471,44 @@ class ConnectorExecutor:
                      'stdout': '\n'.join(out)[:65536], 'stderr': '\n'.join(err)[:65536],
                      'error_code': '; '.join(codes)[:300] or None})
         return base
+
+    def _run_builtin(self, info, step):
+        """Run a builtin file action over SFTP.
+
+        Only ``file.patch`` exists here. ``file.write``/``file.append`` would
+        mean sending a whole body to a remote host, which is exactly the shape
+        this path is moving away from — so they fail with a named error instead
+        of an obscure "program is not absolute".
+        """
+        from . import filepatch
+        result = {'claim_id': None, 'exit_code': None, 'stdout': '', 'stderr': '',
+                  'error_code': None, 'output_truncated': False, 'status': 'failed'}
+        if info is None:
+            result['error_code'] = 'CONNECTION_NOT_CONFIGURED'
+            return result
+        if step.get('program') != '__builtin_patch__':
+            result['error_code'] = 'BUILTIN_NOT_SUPPORTED_OVER_SSH:' + str(step.get('program'))[:40]
+            return result
+        try:
+            client = _connect(info)
+        except Exception as error:
+            result['error_code'] = _classify_connect_error(error)
+            result['stderr'] = str(error)[:300] or type(error).__name__
+            return result
+        sftp = None
+        try:
+            sftp = client.open_sftp()
+            return filepatch.apply(sftp, step.get('params') or {})
+        except Exception as error:
+            result['error_code'] = 'PATCH_SFTP_ERROR'
+            result['stderr'] = type(error).__name__
+            return result
+        finally:
+            for handle in (sftp, client):
+                try:
+                    handle.close()
+                except Exception:
+                    pass
 
     def _execute(self, info, run_as, command, timeout, cancel_event, remote=None):
         """Run one command on the target.

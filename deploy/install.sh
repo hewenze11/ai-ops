@@ -171,7 +171,9 @@ cat >"$DIR/compose.yaml" <<'EOF'
 services:
   control:
     image: ${AI_OPS_IMAGE:-ghcr.io/hewenze11/ai-ops:latest}
-    container_name: ai-ops-control
+    # No container_name on purpose: a fixed name makes the container a host-wide
+    # singleton, so a second install (another --dir, a staging copy) fails with
+    # "name is already in use". Compose derives a per-directory name instead.
     restart: unless-stopped
     ports:
       - "${AI_OPS_BIND:-0.0.0.0}:${AI_OPS_PORT:-8765}:8765"
@@ -256,7 +258,13 @@ for _ in $(seq 1 30); do
 done
 
 TOKEN="$(cat "$DIR/secrets/admin_token")"
-IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+# A VPC box reports its private address first, which is useless to a human on the
+# internet. Ask an echo service, fall back to the interface address.
+PUBLIC_IP="$( (curl -fsS --max-time 4 https://api.ipify.org 2>/dev/null || curl -fsS --max-time 4 https://ifconfig.me/ip 2>/dev/null || true) | tr -d '[:space:]')"
+IP="$PUBLIC_IP"
+if [ -z "$IP" ]; then
+  IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+fi
 [ -n "$IP" ] || IP="<你的服务器IP>"
 
 printf '\n'

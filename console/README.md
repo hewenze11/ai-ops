@@ -10,19 +10,16 @@
 
 ```bash
 npm install            # 或 bun install（仓库里带 bun.lock）
-AI_OPS_CONSOLE_PRESET=static npx vite build
+npm run release        # 构建（static 预设）+ 同步到 ai_ops/console_web/
 ```
 
-产物在 `.output/public/`：`_shell.html` + `assets/`（文件名带内容哈希）+ 少量根
-文件。同步到包里：
+`npm run release` 做的事：用 `AI_OPS_CONSOLE_PRESET=static` 构建，检查 `_shell.html`
+确实存在（预设名写错时 nitro 会**静默回退**到 Cloudflare，产物看起来正常但不对）、
+清单里引用的资源都在，然后整体替换 `ai_ops/console_web/assets/` 并写 `index.html`。
+旧哈希的 bundle 会一并删掉，不会越积越多。已经构建过、只想重新拷一次时用
+`npm run release:copy`。
 
-```powershell
-# 在仓库根目录执行
-Copy-Item console\.output\public\assets ai_ops\console_web\assets -Recurse -Force
-Copy-Item console\.output\public\favicon.ico,console\.output\public\robots.txt ai_ops\console_web -Force
-Copy-Item console\.output\public\_shell.html ai_ops\console_web\index.html -Force
-# 旧哈希的 bundle 要删掉，否则包里会越积越多
-```
+产物在 `.output/public/`：`_shell.html` + `assets/`（文件名带内容哈希）+ 少量根文件。
 
 `AI_OPS_CONSOLE_PRESET` 的另外两个值：`node`（独立 Node 进程 + `/api` 代理，用于
 单独跑控制台或调试 SSR），不设（nitro 默认云端预设，本产品不用）。

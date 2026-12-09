@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",
+    "release": "node scripts/release.mjs",
+    "release:copy": "node scripts/release.mjs --skip-build",
     "build:dev": "vite build --mode development",
     "preview": "vite preview",
     "lint": "eslint .",

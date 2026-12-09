@@ -82,13 +82,25 @@ two 层，判断的内容不同：
 | 进程被杀 | `kill -9` 测试 Agent，1 分钟后手工拉起 | 本机新增 `agent_killed` 事件（带上次会话、最后样本、dmesg 尾）；服务端 `asset_crash_events` 落一条，从上报到入库 18 毫秒 |
 | 正常重启 | `reboot` | **不报**。Agent 收到 SIGTERM 写了 clean 标记，重启后不该刷出一条「宕机」 |
 | 断电（硬复位） | `echo b > /proc/sysrq-trigger`（不 sync、不发信号），开机后拉起 Agent | spool 文件在断电后完好（样本 28 → 37，序号连续）；本机记录 `host_restarted`，`boot_id_changed=true`、`previous_uptime_s=246`、dmesg 尾部 4.1 KB；服务端 `asset_crash_events` 落一条，控制台时间线最左出现黄色「整机重启」标记 |
+| 内存打满（OOM） | `stress-ng --vm 2 --vm-bytes 100%` 只把宿主推到 93% 不触发；改用脚本逐页写满，并把测试 Agent 的 `oom_score_adj` 设为 1000 定向命中 | 内核 `Out of memory: Killed process … (python3) … oom_score_adj:1000`；采样在 93.2% / 65.5% 的压力段完整落库；重启后本机记录 `agent_killed`，服务端 `asset_crash_events` 32 毫秒内落一条；样本 seq 5→206 **序号连续**、`gap_ranges` 为空 |
 
 崩溃时间是**检测时刻**，不是死亡时刻：真实死亡发生在最后一条采样与本次启动之间，
 所以事件里同时给 `last_sample_at`，界面上的时间线也按采样序号排。
 
+### 一个由 OOM 实验暴露出来的盲区
+
+OOM 这次 Agent 死了 5 分 27 秒（uptime 2653.6 → 2979.9），期间没有采样，但 **seq 连续**
+（202 → 203），所以 `gap_ranges` 为空——按「序号缺没缺」判定，这是对的；但按「时间上有没有
+沉默」看，画面上一格都没有，横轴又是 seq，于是这 5 分钟在图上看起来和 15 秒一样宽。
+
+结论：`gap_ranges` 只能说明「有没有丢数据」，不能说明「有没有沉默」。要看到后者，需要
+由相邻样本的 `at` 差值反推时间空洞（例如 > 3 × 采样间隔）并单独标注。目前控制台没做，
+已在待办里。
+
 ## 已知未做
 
-- 没有在真机上做过**内存打满**（`stress-ng`）抓最后心跳的实验；OOM 那条路径目前只有单元测试
-  覆盖。
-- 压力实验（`stress-ng` 打满内存/CPU 抓最后心跳）未做：209 上有官网在跑，不适合
-  做可牺牲机器。
+- 控制台没有按 `at` 反推「时间沉默」并标注（见上一节），seq 连续但中断很久的情况会被
+  画成一格 15 秒。
+- 定向 OOM 实验是靠把测试 Agent 的 `oom_score_adj` 调到 1000 强制命中的；**没有**在真机上
+  验证加固后的 `oom_score_adj=-900` 能让 Agent 在内存打满时活下来（那需要制造竞争而不是
+  定向命中）。目前只有部署脚本生成的 `compose.override.yaml` / systemd 指令与单元测试。

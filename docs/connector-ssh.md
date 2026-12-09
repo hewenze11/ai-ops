@@ -47,29 +47,45 @@ chown 10001:10001 /opt/ai-ops/connector/id_ed25519
 
 ## 以 `run_as` 身份写文件（SSH 资产）
 
-SFTP 没有“换用户”这回事：字节永远由**登录账号**写。所以 `file.write`/`file.patch`/
-`file.append`/`file.restore` 分两步落地：
+SFTP 没有“换用户”这回事，字节只能由**登录账号**写出；而 `chown` 是 root 的特权，
+非 root 登录账号想把文件交给别人这条路根本走不通。所以当 `run_as != ssh_user` 时，
+字节不落盘到登录账号名下，而是经 stdin 直接灌给以 `run_as` 运行的 `tee`：
 
-1. 登录账号把新内容写成同目录的 `.aiops-<毫秒>.tmp`，`chmod` 成原文件的模式，
-   再把属主改成 `run_as` 的 uid/gid；
-2. 只有 rename 这一步交给 `run_as`：`sudo -n -u <run_as> -- mv -f -- <临时文件> <目标>`。
+1. `sudo -n -u <run_as> -- /usr/bin/tee -- <同目录 .aiops-<毫秒>.tmp>`，新内容从 stdin 写入；
+2. `sudo -n -u <run_as> -- /bin/chmod <原模式> -- <临时文件>`；
+3. `sudo -n -u <run_as> -- /bin/mv -f -- <临时文件> <目标>`。
 
-这样“谁有权往这个目录里放文件”（由 `run_as` 的目录权限决定）和“文件归谁”
-（由 `run_as` 决定）都真实成立，收据、审批卡片和审计里写的账号就是实际动手的账号。
+每一步都真的以 `run_as` 执行，收据、审批卡片和审计里写的账号就是实际动手的账号，
+文件属主天然是它，不需要也不依赖 chown。
+
+sudoers 需要这四项（`/bin/true` 供预检）：
+
+```
+t4op ALL=(t4ops) NOPASSWD: /bin/true, /usr/bin/tee, /bin/chmod, /bin/mv
+```
 
 前置检查在**任何步骤执行之前**做：`id -u/-g <run_as>` 能解析、`sudo -n -u <run_as>
 -- /bin/true` 返回 0。任一不成立→整单 `WRITE_IDENTITY_UNAVAILABLE`，一步都不跑。
-单步执行中 rename 失败（sudoers 里没放 `mv`、目录权限不足）同样报这个码，临时文件
-会被清掉，目标文件保持原样。
+执行中任何一步失败（sudoers 少 `tee`/`chmod`/`mv`、目录不可写）同样报这个码：
+目标文件保持原样，临时文件由登录账号尝试删除（目录对登录账号可写时能删掉；
+删不掉就留着，不会顶替目标）。
 
 其它硬规则：目标文件必须属于 `run_as`（否则 `WRITE_IDENTITY_OWNER_MISMATCH`，
-和 Agent 本地路径一致）；备份仍由登录账号写进 `/var/lib/ai-ops/backups/files`、0600
-root，因为“能恢复”不应该跟着被改的文件一起换主。
+和 Agent 本地路径一致）。备份仍由登录账号写，因此**非 root 登录时备份目录必须对它可写**：
+默认 `/var/lib/ai-ops/backups/files`，可用环境变量 `AI_OPS_BACKUP_DIR` 改到例如
+`/home/ops/.ai-ops/backups/files`；写不进去就报 `PATCH_BACKUP_UNAVAILABLE` 并且不动目标
+文件（没有备份就没有回滚，宁可不改）。
 
-真机验证（209，2026-12-09）：登录 `root`、`run_as=t4ops`，改 `/srv/t4/app.conf`
-（原 `t4ops:t4ops 640`）→ 内容更新、属主和模式不变；新建 `/srv/t4/new.conf` → 属主
-`t4ops`、`644`；`run_as=ghostuser`（不存在）→ `WRITE_IDENTITY_UNAVAILABLE`，目标机
-上没有任何变化。
+真机验证（209，2026-12-09，登录 `t4op` 非 root、`run_as=t4ops`，`/srv/t4b/app.conf`
+原 `t4ops:t4ops 640`，目录 `2770 t4ops`）：
+
+| 场景 | 结果 |
+|---|---|
+| 无 sudoers | 预检即 `WRITE_IDENTITY_UNAVAILABLE`，目标零变化、无临时文件 |
+| `NOPASSWD: true, tee, chmod, mv` | 成功，内容更新，属主 `t4ops:t4ops`、模式 `640` 不变 |
+| `NOPASSWD: true, tee`（缺 chmod/mv） | 第三步失败 → `WRITE_IDENTITY_UNAVAILABLE`，目标原样、临时文件已清理 |
+
+登录 `root`、`run_as=t4ops`（管理员账号直连）此前的验证仍然成立。
 
 ## 取消
 

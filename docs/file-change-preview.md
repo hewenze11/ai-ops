@@ -331,6 +331,10 @@ Agent（`projects/ai-ops-agent`）：
 **只有 rename 这一步在 `run_as` 的子进程里执行**——rename 才是“让新内容可见”的动作，
 也正好决定了两件事：那个账号对目录有没有写权限、以及文件最后归谁。
 
+**SSH 侧（2026-12-09，与 Agent 侧不同）**：远端登录账号无法把文件 `chown` 给别人
+（那是 root 的特权），所以字节不经 SFTP 落盘，而是从 stdin 交给以 `run_as` 运行的
+`tee`，再由同一个账号 `chmod`、`mv` 落位。细节见 `docs/connector-ssh.md`。
+
 - 目标文件已存在、且属主不是 `run_as` → `WRITE_IDENTITY_OWNER_MISMATCH`（预览阶段就拒绝，
   不会让人批准一个注定失败的改动）。否则一个无权限的账号可以借 root 之手接管 root 的文件。
 - 临时文件在 rename 前 `chown` 给 `run_as`，产物属主就是它；目录不可写时子进程失败 →
@@ -338,12 +342,11 @@ Agent（`projects/ai-ops-agent`）：
 - Agent 进程不是 root 而 `run_as` 又不是它自己 → `USER_SWITCH_UNAVAILABLE`，拒绝执行，
   而不是“以 daemon 的身份跑了、回执写着别人”。
 
-**SSH 侧（未实现，改为明确拒绝）**：SFTP 没有办法切换用户，写入必然发生在登录账号
-（通常是 root）身上。以前这会静默发生——卡片、回执、审计都写 `run_as`，实际是 root 写的。
-现在 `run_as != ssh_user` 且变更集里含文件步骤时，预览和执行都直接
-`WRITE_IDENTITY_UNAVAILABLE`，不做任何一步（含前面的 service 步骤）。
-真正支持需要“上传临时文件 → `sudo -n -u <run_as> mv` 落位”，要求目标上有对应的
-NOPASSWD 规则；单独作为下一步做。
+**SSH 侧（2026-12-09 实现）**：SFTP 没法切换用户，登录账号也不一定有权 `chown`。
+所以 `run_as != ssh_user` 时，字节经 stdin 给以 `run_as` 运行的 `tee`，由它 `chmod`
+和 `mv` 落位；执行前先探测账号与 `sudo -n`，不成立就整单 `WRITE_IDENTITY_UNAVAILABLE`
+（含前面的 service 步骤，一步不跑）。sudoers 需要 `true`、`tee`、`chmod`、`mv` 四条
+NOPASSWD，示例见 `docs/connector-ssh.md`。
 
 验证：
 

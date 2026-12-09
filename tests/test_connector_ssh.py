@@ -335,8 +335,9 @@ def test_a_file_step_for_another_account_is_refused_over_sftp(monkeypatch):
 
     Silently writing as root and reporting the run_as account would make the
     approval card, the receipt and the audit all describe a user that never
-    touched the file. Over SFTP only the rename can run as that account, so
-    the change set is stopped before any step when ``sudo -n`` cannot do it.
+    touched the file. Over SFTP the bytes can only reach that account through
+    ``sudo``, so the change set is stopped before any step when ``sudo -n``
+    cannot do it.
     """
     from ai_ops import actions, connector_ssh
     from test_filepatch import FakeSFTP
@@ -410,13 +411,35 @@ class _ProbeChannel:
 
     def exec_command(self, command):
         self.command = command
-        if command.startswith('sudo -n -u nginx -- mv -f -- '):
-            parts = shlex.split(command)
-            self.sftp.posix_rename(parts[-2], parts[-1])
-            self._out, self._err, self._code = b'', b'', 0
-            return
+        parts = shlex.split(command)
+        self._pending = None
+        if parts[:5] == ['sudo', '-n', '-u', 'nginx', '--']:
+            tool, args = parts[5], parts[6:]
+            if tool.endswith('/tee'):
+                # The bytes arrive on stdin; the file is created by nginx.
+                self._pending = args[-1]
+                self._out, self._err, self._code = b'', b'', 0
+                return
+            if tool.endswith('/chmod'):
+                self.sftp.chmod(args[2], int(args[0], 8))
+                self._out, self._err, self._code = b'', b'', 0
+                return
+            if tool.endswith('/mv'):
+                self.sftp.posix_rename(args[2], args[3])
+                self._out, self._err, self._code = b'', b'', 0
+                return
         code, out, err = self.answers.get(command, (127, '', 'unexpected command'))
         self._out, self._err, self._code = out.encode(), err.encode(), code
+
+    def sendall(self, data):
+        if self._pending:
+            from test_filepatch import stat_result
+            self.sftp.files[self._pending] = data
+            self.sftp.attrs[self._pending] = stat_result(0o100644, 101, 101)
+            self._pending = None
+
+    def shutdown_write(self):
+        pass
 
     def makefile(self, mode='rb'):
         return io.BytesIO(self._out)

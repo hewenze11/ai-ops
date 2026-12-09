@@ -49,16 +49,24 @@ def _apply_call(program, sftp, params, identity=None):
             '__builtin_append__': filepatch.apply_append}[program](sftp, params, identity)
 
 
-def _short_run(client, command, timeout=20):
+def _short_run(client, command, timeout=20, data=None):
     """Run one short command as the login account: (exit_code, out, err).
 
     Used only for looking up an account's ids and checking that ``sudo -n`` can
-    take the rename; nothing here is part of a change set.
+    take the rename; nothing here is part of a change set. ``data``, when given,
+    is fed to the command's stdin — that is how the bytes reach a ``tee``
+    running as the approved account without ever being written under ours.
     """
     channel = client.get_transport().open_session(timeout=CONNECT_TIMEOUT)
     channel.settimeout(timeout)
     try:
         channel.exec_command(command)
+        if data is not None:
+            channel.sendall(data)
+        try:
+            channel.shutdown_write()
+        except Exception:
+            pass
         out = channel.makefile('rb').read()
         err = channel.makefile_stderr('rb').read()
         code = channel.recv_exit_status()
@@ -87,7 +95,7 @@ def _identity(client, info, run_as):
     if code != 0 or len(fields) != 2 or not all(field.isdigit() for field in fields):
         raise filepatch.PatchRejected('WRITE_IDENTITY_UNAVAILABLE')
     return filepatch.Identity(login, run_as, uid=int(fields[0]), gid=int(fields[1]),
-                              run=lambda command: _short_run(client, command))
+                              run=lambda command, data=None: _short_run(client, command, data=data))
 
 
 def _apply_call(program, sftp, params, identity=None):
@@ -635,11 +643,11 @@ class ConnectorExecutor:
     def _identity_refusal(self, resolved, payload):
         """Fail a change set before any step runs when run_as cannot be honoured.
 
-        Over SFTP the bytes are written by the login account and only the final
-        rename is handed to ``run_as`` through ``sudo -n``. Before anything
-        runs, check that the account exists and that the login account may
-        ``sudo`` without a password: discovering that after the first step
-        already ran would report "some of it happened".
+        When the login account is not ``run_as``, every byte and every step of
+        the write runs as ``run_as`` through ``sudo -n`` (the login account
+        only supplies stdin). Before anything runs, check that the account
+        exists and that ``sudo -n`` works at all: discovering that after the
+        first step already ran would report "some of it happened".
         """
         run_as = payload.get('run_as')
         info = self._connection(payload.get('asset_id'))

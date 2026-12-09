@@ -17,10 +17,11 @@ somewhere the approver never saw:
    a way back;
 4. the replacement keeps the original owner, group and mode — a config owned
    by a service account must not come back as root. When the change was
-   approved as a different account (``run_as``), only the rename is handed to
-   that account, so the file belongs to it and its directory permissions are
-   the ones that decide; if ``sudo -n`` cannot do that, the write is refused
-   rather than performed under the wrong identity (see ``Identity``).
+   approved as a different account (``run_as``), the bytes go to that account
+   over stdin and it writes, chmods and renames the file itself, so the file
+   belongs to it and its directory permissions are the ones that decide; if
+   ``sudo -n`` cannot do that, the write is refused rather than performed under
+   the wrong identity (see ``Identity``).
 
 SFTP is used rather than a shell command on purpose: there is no quoting layer
 between here and the file, so nothing in a path or a snippet can re-parse as
@@ -30,6 +31,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import os
 import posixpath
 import re
 import shlex
@@ -39,7 +41,23 @@ import time
 MAX_PATCH_BYTES = 8 * 1024 * 1024
 MAX_EDITS = 20
 MAX_EDIT_BYTES = 256 * 1024
-BACKUP_DIR = '/var/lib/ai-ops/backups/files'
+DEFAULT_BACKUP_DIR = '/var/lib/ai-ops/backups/files'
+
+
+def backup_dir():
+    """Where backups live on the target host.
+
+    Read per call, not at import: the standalone agent and the service both run
+    long-lived, and a deployment may point this somewhere else at start-up.
+    Over SSH the backup is written by the **login account**, so when that
+    account is not root it needs a directory it can write (``AI_OPS_BACKUP_DIR``,
+    or the default with a group both accounts share).
+    """
+    return os.environ.get('AI_OPS_BACKUP_DIR') or DEFAULT_BACKUP_DIR
+
+
+# Kept so existing callers and tests can name the default location.
+BACKUP_DIR = DEFAULT_BACKUP_DIR
 
 
 class PatchRejected(Exception):
@@ -51,19 +69,20 @@ class PatchRejected(Exception):
 
 
 class Identity:
-    """Who the new bytes must belong to, and who may publish them.
+    """Who the new bytes must belong to, and who may write them.
 
-    Over SFTP the bytes are always written by the SSH login account. When the
-    change was approved as a different account, only the final rename runs as
-    that account (``sudo -n -u <run_as> mv``): that is the one step that decides
-    who may put a file in the directory and who ends up owning it. It is the
-    same split the standalone agent uses locally — write the temp file, hand
-    the rename to the account that was approved.
+    Over SFTP the bytes can only be written by the SSH login account, and a
+    non-root account cannot hand a file to another owner (``chown`` is root's
+    privilege). So when the change was approved as a different account, the
+    bytes never land under the login account's name: they go over stdin to
+    ``tee`` run as ``run_as``, which then chmods and renames the file itself.
+    Every step that decides identity runs as the account the receipt names.
 
     ``login_user`` is the account the connection authenticates as; ``run_as``
     is who the receipt will name. ``uid``/``gid`` are resolved by the caller
     because only it can ask the target host, and ``run`` executes one command
-    there as the login account (returning (exit_code, stdout, stderr)).
+    there as the login account, optionally feeding it stdin
+    (returning (exit_code, stdout, stderr)).
     """
 
     def __init__(self, login_user, run_as=None, uid=None, gid=None, run=None):
@@ -97,26 +116,63 @@ class Identity:
             return None
         return attributes.st_uid, attributes.st_gid
 
-    def publish(self, sftp, temporary, path):
-        """Make ``temporary`` visible at ``path``, as the approved account."""
-        if not self.switches:
-            if not hasattr(sftp, 'posix_rename'):
-                raise PatchRejected('PATCH_ATOMIC_RENAME_UNAVAILABLE')
-            sftp.posix_rename(temporary, path)
-            return
-        if self.uid is None or self._run is None:
-            raise PatchRejected('WRITE_IDENTITY_UNAVAILABLE')
-        command = 'sudo -n -u %s -- mv -f -- %s %s' % (
-            shlex.quote(self.run_as), shlex.quote(temporary), shlex.quote(path))
+    def write(self, sftp, path, attributes, payload):
+        """Put ``payload`` at ``path`` as the approved account, over sudo only.
+
+        Over SFTP the bytes can only be written by the login account, and a
+        non-root login cannot hand a file to another owner: ``chown`` is root's
+        privilege. So the bytes are piped into ``tee`` run as ``run_as``, then
+        chmod'ed and renamed by it. Nothing is ever written to the target
+        directory under the login account's name, and every step that decides
+        identity runs as the account the receipt will name.
+
+        Requires passwordless ``tee``, ``chmod`` and ``mv`` for ``run_as`` in
+        the login account's sudoers; the preflight checks only ``true``, so a
+        missing entry surfaces here — before the rename, with the temp file
+        removed and the target untouched.
+        """
+        directory = posixpath.dirname(path) or '/'
+        temporary = posixpath.join(directory, '.aiops-%d.tmp' % int(time.time() * 1000 % 1000000))
+        mode = stat.S_IMODE(attributes.st_mode) if attributes is not None else 0o644
+        account = shlex.quote(self.run_as)
+
+        def sudo(command):
+            return self._run('sudo -n -u %s -- %s' % (account, command))[0]
+
         try:
-            code = self._run(command)[0]
+            if self._write(temporary, payload) != 0:
+                raise PatchRejected('WRITE_IDENTITY_UNAVAILABLE')
+            if sudo('/bin/chmod %04o -- %s' % (mode, shlex.quote(temporary))) != 0:
+                raise PatchRejected('WRITE_IDENTITY_UNAVAILABLE')
+            if sudo('/bin/mv -f -- %s %s' % (shlex.quote(temporary), shlex.quote(path))) != 0:
+                raise PatchRejected('WRITE_IDENTITY_UNAVAILABLE')
+        except PatchRejected:
+            try:
+                sftp.remove(temporary)
+            except IOError:
+                pass
+            raise
+
+    def _write(self, temporary, payload):
+        command = 'sudo -n -u %s -- /usr/bin/tee -- %s' % (
+            shlex.quote(self.run_as), shlex.quote(temporary))
+        try:
+            return self._run(command, payload)[0]
         except Exception:
-            code = None
-        if code != 0:
-            # No passwordless rule for this account, no ``mv`` in its sudoers
-            # entry, or the rename itself failed: all mean the write would have
-            # landed under the wrong identity, so nothing is published.
+            return None
+
+    def publish(self, sftp, temporary, path):
+        """Make ``temporary`` visible at ``path`` when we are the owner.
+
+        Only reached when the login account is the approved account; a switched
+        identity writes the file itself (``write``) and never has a temp file
+        of ours to publish.
+        """
+        if self.switches:
             raise PatchRejected('WRITE_IDENTITY_UNAVAILABLE')
+        if not hasattr(sftp, 'posix_rename'):
+            raise PatchRejected('PATCH_ATOMIC_RENAME_UNAVAILABLE')
+        sftp.posix_rename(temporary, path)
 
 
 def apply_edits(text: str, edits: list[dict]) -> str:
@@ -167,6 +223,9 @@ def _replace(sftp, path, attributes, payload, identity=None):
     """
     identity = identity or Identity(login_user=None)
     identity.gate(attributes)
+    if identity.switches:
+        identity.write(sftp, path, attributes, payload)
+        return
     directory = posixpath.dirname(path) or '/'
     temporary = posixpath.join(directory, '.aiops-%d.tmp' % int(time.time() * 1000 % 1000000))
     with sftp.open(temporary, 'wb') as handle:
@@ -210,14 +269,20 @@ def _ensure_dir(sftp, path):
 
 
 def _backup(sftp, path, data):
-    _ensure_dir(sftp, BACKUP_DIR)
+    directory = backup_dir()
     stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
     name = '%s-%s-%s' % (stamp, hashlib.sha256(data).hexdigest()[:12],
                          posixpath.basename(path) or 'file')
-    target = posixpath.join(BACKUP_DIR, name)
-    with sftp.open(target, 'wb') as handle:
-        handle.write(data)
-        handle.flush()
+    target = posixpath.join(directory, name)
+    try:
+        _ensure_dir(sftp, directory)
+        with sftp.open(target, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+    except IOError:
+        # No backup means no undo. Refuse before the file is replaced rather
+        # than leave a change nobody can roll back.
+        raise PatchRejected('PATCH_BACKUP_UNAVAILABLE')
     try:
         sftp.chmod(target, 0o600)
     except IOError:
@@ -334,7 +399,7 @@ BACKUP_ID = re.compile(r'^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}-[A-Za-z0-9._-]{1,128}$
 def _backup_path(sftp, backup_id):
     if not isinstance(backup_id, str) or not BACKUP_ID.match(backup_id):
         raise PatchRejected('RESTORE_BACKUP_ID_INVALID')
-    path = posixpath.join(BACKUP_DIR, backup_id)
+    path = posixpath.join(backup_dir(), backup_id)
     try:
         attributes = sftp.lstat(path)
     except IOError:

@@ -215,9 +215,11 @@ def test_preview_refuses_what_apply_would_refuse():
 
 # --- writing as an account that is not the login account --------------------
 #
-# Over SFTP the bytes are always written by the login account. When the change
-# was approved as another account, only the rename may run as that account, or
-# the approval card, the receipt and the file's owner describe different actors.
+# Over SFTP the login account is the only one that can write, and it cannot
+# hand a file to another owner. When the change was approved as another
+# account, the bytes go to that account over stdin (``tee``) and it does the
+# chmod and the rename itself, or the approval card, the receipt and the file's
+# owner describe different actors.
 
 import shlex
 
@@ -226,23 +228,53 @@ def _identity(sftp, runner, run_as='nginx', uid=101, gid=101):
     return filepatch.Identity('root', run_as, uid=uid, gid=gid, run=runner)
 
 
-def test_a_write_approved_as_another_account_hands_the_rename_to_it():
+def _sudo_host(sftp, uid=101, gid=101, refuse=()):
+    """A runner that behaves like the target host's sudo would.
+
+    ``tee`` receives the bytes on stdin and creates the file owned by the
+    approved account; ``chmod`` and ``mv`` act on it. Commands naming a tool in
+    ``refuse`` exit 1 with sudo's usual refusal, so a sudoers entry that is
+    missing can be simulated.
+    """
+    seen = []
+
+    def runner(command, data=None):
+        seen.append((command, data))
+        parts = shlex.split(command)
+        # sudo -n -u <account> -- <tool> <args...>
+        assert parts[:5] == ['sudo', '-n', '-u', 'nginx', '--'], command
+        tool, args = parts[5], parts[6:]
+        if any(name in tool for name in refuse):
+            return 1, '', 'sudo: a password is required'
+        if tool.endswith('/tee'):
+            sftp.files[args[-1]] = data or b''
+            sftp.attrs[args[-1]] = stat_result(stat.S_IFREG | 0o644, uid, gid)
+            return 0, '', ''
+        if tool.endswith('/chmod'):
+            sftp.chmod(args[2], int(args[0], 8))
+            return 0, '', ''
+        if tool.endswith('/mv'):
+            sftp.posix_rename(args[2], args[3])
+            return 0, '', ''
+        return 1, '', 'unexpected command'
+
+    runner.seen = seen
+    return runner
+
+
+def test_a_write_approved_as_another_account_is_written_by_it():
     path = '/etc/nginx/app.conf'
     sftp = FakeSFTP({path: BODY}, {path: stat_result(stat.S_IFREG | 0o640, 101, 101)})
-    commands = []
-
-    def runner(command):
-        commands.append(command)
-        parts = shlex.split(command)
-        # sudo -n -u nginx -- mv -f -- <temp> <target>
-        sftp.posix_rename(parts[-2], parts[-1])
-        return 0, '', ''
+    runner = _sudo_host(sftp)
 
     report = filepatch.apply(sftp, params(), _identity(sftp, runner))
     assert report['status'] == 'succeeded', report
     assert sftp.files[path] == b'worker_processes 4;\nkeepalive 10;\n'
-    assert commands and commands[0].startswith('sudo -n -u nginx -- mv -f -- ')
-    # The file belongs to the account that published it, not to root.
+    commands = [command for command, _ in runner.seen]
+    assert '/usr/bin/tee' in commands[0]
+    assert commands[-1].startswith('sudo -n -u nginx -- /bin/mv -f -- ')
+    # The bytes went over stdin to the approved account, never written by root.
+    assert runner.seen[0][1] == b'worker_processes 4;\nkeepalive 10;\n'
     assert (sftp.attrs[path].st_uid, sftp.attrs[path].st_gid) == (101, 101)
     assert stat.S_IMODE(sftp.attrs[path].st_mode) == 0o640
 
@@ -250,31 +282,41 @@ def test_a_write_approved_as_another_account_hands_the_rename_to_it():
 def test_a_create_approved_as_another_account_is_owned_by_it():
     path = '/etc/nginx/new.conf'
     sftp = FakeSFTP({})
-
-    def runner(command):
-        parts = shlex.split(command)
-        sftp.posix_rename(parts[-2], parts[-1])
-        return 0, '', ''
+    runner = _sudo_host(sftp)
 
     report = filepatch.apply_write(sftp, {'path': path, 'content': 'x\n', 'base_sha256': None},
                                    _identity(sftp, runner))
     assert report['status'] == 'succeeded', report
     assert sftp.files[path] == b'x\n'
     assert (sftp.attrs[path].st_uid, sftp.attrs[path].st_gid) == (101, 101)
+    assert stat.S_IMODE(sftp.attrs[path].st_mode) == 0o644
 
 
 def test_a_write_refuses_a_file_owned_by_somebody_else():
     path = '/etc/nginx/app.conf'
     sftp = FakeSFTP({path: BODY}, {path: stat_result(stat.S_IFREG | 0o644, 0, 0)})
     with pytest.raises(filepatch.PatchRejected) as error:
-        filepatch.preview(sftp, params(), _identity(sftp, lambda command: (0, '', '')))
+        filepatch.preview(sftp, params(), _identity(sftp, lambda command, data=None: (0, '', '')))
     assert error.value.code == 'WRITE_IDENTITY_OWNER_MISMATCH'
 
 
 def test_a_failed_sudo_publishes_nothing_and_leaves_no_temp_file():
     path = '/etc/nginx/app.conf'
     sftp = FakeSFTP({path: BODY}, {path: stat_result(stat.S_IFREG | 0o644, 101, 101)})
-    report = filepatch.apply(sftp, params(), _identity(sftp, lambda command: (1, '', 'denied')))
+    report = filepatch.apply(sftp, params(),
+                             _identity(sftp, lambda command, data=None: (1, '', 'denied')))
+    assert report['status'] == 'failed'
+    assert report['error_code'] == 'WRITE_IDENTITY_UNAVAILABLE'
+    assert sftp.files[path] == BODY
+    assert [name for name in sftp.files if name.endswith('.tmp')] == []
+
+
+def test_a_sudoers_entry_without_chmod_leaves_the_target_untouched():
+    path = '/etc/nginx/app.conf'
+    sftp = FakeSFTP({path: BODY}, {path: stat_result(stat.S_IFREG | 0o640, 101, 101)})
+    runner = _sudo_host(sftp, refuse=('chmod',))
+
+    report = filepatch.apply(sftp, params(), _identity(sftp, runner))
     assert report['status'] == 'failed'
     assert report['error_code'] == 'WRITE_IDENTITY_UNAVAILABLE'
     assert sftp.files[path] == BODY

@@ -45,11 +45,13 @@
 - **T4 以 `run_as` 身份写文件**：Agent 侧子进程降权、SSH 侧 `sudo -n -u <run_as>` 装临时文件再 rename。
   完成后「AI 改文件」与「AI 执行命令」的身份语义才一致。
   ◐ Agent 侧已完成（只有 rename 在以该账号运行的子进程中执行，属主/目录权限真实生效）。
-  SSH 侧（2026-12-09 完成）：登录账号写临时文件、`chown` 到 `run_as`，再
-  `sudo -n -u <run_as> -- mv -f` 落位；执行前先探测 `id` 与 `sudo -n`，不成立则整单
-  `WRITE_IDENTITY_UNAVAILABLE`、一步不跑；目标文件不属于 `run_as` 时
-  `WRITE_IDENTITY_OWNER_MISMATCH`。真机：`root` 登录、`run_as=t4ops` 改/建文件，
-  属主与模式均正确。
+  SSH 侧（2026-12-09 完成）：非 root 登录无法 `chown`，改为字节经 stdin 交给以
+  `run_as` 运行的 `tee`，同一账号 `chmod` + `mv` 落位；执行前先探测 `id` 与 `sudo -n`，
+  不成立则整单 `WRITE_IDENTITY_UNAVAILABLE`、一步不跑；目标文件不属于 `run_as` 时
+  `WRITE_IDENTITY_OWNER_MISMATCH`。备份目录对非 root 登录不可写时报
+  `PATCH_BACKUP_UNAVAILABLE`（可用 `AI_OPS_BACKUP_DIR` 指到可写位置）。真机：`root`
+  登录建/改文件；`t4op`（非 root）三分支——无 sudoers 预检拒绝、`true+tee+chmod+mv`
+  成功且属主 `t4ops:640` 不变、缺 `chmod/mv` 时目标原样且临时文件清理。
 
 验收：8 个场景回归（新建/修改/追加/删除/回滚/权限不符/目标为符号链接/非 UTF-8）
 + 真机 root 与非 root 账号各一次；全量测试不得低于 787 passed。

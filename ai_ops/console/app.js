@@ -2194,12 +2194,12 @@
 
     const stats = el('div');
     styleAll(stats, { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '10px', margin: '6px 0 12px' });
-    stats.appendChild(bbStat('最后一次记录', lastEvent ? fmt(lastEvent.at) : '—', lastEvent && !last ? '上一次运行留下的生命周期事件，没有采样' : (last ? '机器本地时钟 · 序号 #' + last.seq : '')));
+    stats.appendChild(bbStat('最后一次采样', last ? fmt(last.at) : (lastEvent ? fmt(lastEvent.at) : '—'), last ? '机器本地时钟 · 序号 #' + last.seq : (lastEvent ? '上一次运行留下的生命周期事件，没有采样' : '')));
     stats.appendChild(bbStat('距最后一次上报', typeof data.silent_for === 'number' ? bbElapsed(data.silent_for) : '—', typeof data.silent_for === 'number' ? '按控制面收到最后一条样本的时刻计算（' + fmt(Date.now() / 1000 - data.silent_for) + '）' : '从没收到过样本'));
     const act = bbActivity(last ? last.activity : null);
     stats.appendChild(bbStat('当时在做什么', last ? act.label : (lastEvent ? '未记录' : '—'), last ? '内存 ' + bbNum(last.mem_used_pct) + '% · 负载 ' + bbNum(last.load1, 2) : (lastEvent ? '机器重启前没来得及落采样' : '')));
     stats.appendChild(bbStat('断档', gaps.length ? gaps.length + ' 段' : '连续', gaps.length ? gaps.map(bbGapText).join('；') : '本窗口内采样序号连续'));
-    stats.appendChild(bbStat('崩溃事件', events.length ? [kills ? '被杀 ' + kills : '', restarts ? '重启 ' + restarts : ''].filter(Boolean).join(' · ') : '无', events.length ? '向下展开看内核尾部' : (crashes.length ? '仅有服务端入库记录' : '本窗口没有非正常退出事件')));
+    stats.appendChild(bbStat('崩溃事件', events.length ? [kills ? '被杀 ' + kills : '', restarts ? '重启 ' + restarts : ''].filter(Boolean).join(' · ') : '无', events.length ? '最近 ' + fmt(lastEvent.at) + ' · 向下展开看内核尾部' : (crashes.length ? '仅有服务端入库记录' : '本 spool 没有非正常退出事件')));
     panel.appendChild(stats);
 
     if (samples.length) {

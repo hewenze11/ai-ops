@@ -48,13 +48,13 @@ fixtures['/api/v1/tasks/pending'] = fixtures['/api/v1/console/tasks?limit=100'][
 const context={AbortController,structuredClone,document,window:{addEventListener(){},location:{origin:'https://console.example.test'}},location:{hash:''},sessionStorage:{getItem(){},setItem(){}},crypto:{randomUUID:()=> 'test12345678'},setTimeout:(fn,ms)=>{timers.push({fn,ms});return timers.length;},clearTimeout(){},setInterval:()=>1,clearInterval(){},URLSearchParams,TextDecoder,console,confirm:()=>true,prompt:()=>null,
  fetch:async(path,options)=>{calls.push({path,options});let value=fixtures[path];if(value===undefined && options.method==='GET')throw new Error('Unmocked '+path);return {ok:true,text:async()=>JSON.stringify(value??{})};}};
 let code=fs.readFileSync(__dirname+'/app.js','utf8');
-code=code.replace('  window.addEventListener("beforeunload"', '  globalThis.testUI = { addImages, drawImageDrafts, getImageDrafts:role=>imageDrafts.get(role)||[], skillImportDialog, accountOptions, accountRequestCard, drawChatLog, api, resetSession, readCache, inflight, refreshListCache, pageHelp, assetMemoryEditor, boot, getState:()=>state, loadChat, VIEWS, say, renderNav, assetCard, assetLifecycleAction, assetEditor, loadHeartbeatRecords, roleModelFields, statePulse, turnCard, roleCreator, assetCreator, assetConnectionSettings, sshCredentialFields, skillEditor, heartbeatDialog, stepsPanel, taskActionCard, renderChatLog, loadAssets, loadSkills, loadCustom, loadDocuments, loadLogs, loadRawLogs, loadMemory, documentEditor, roleSettings, customTaskEditor, triggerTokenPanel, setState: (value) => {state=value;token="test-token";} };\n  window.addEventListener("beforeunload"');
+code=code.replace('  window.addEventListener("beforeunload"', '  globalThis.testUI = { addImages, drawImageDrafts, getImageDrafts:role=>imageDrafts.get(role)||[], skillImportDialog, accountOptions, accountRequestCard, drawChatLog, api, resetSession, readCache, inflight, refreshListCache, pageHelp, assetMemoryEditor, boot, getState:()=>state, loadChat, VIEWS, say, renderNav, assetCard, assetLifecycleAction, assetEditor, loadHeartbeatRecords, roleModelFields, statePulse, turnCard, roleCreator, assetCreator, assetConnectionSettings, assetBlackbox, blackboxPanel, sshCredentialFields, skillEditor, heartbeatDialog, stepsPanel, taskActionCard, renderChatLog, loadAssets, loadSkills, loadCustom, loadDocuments, loadLogs, loadRawLogs, loadMemory, documentEditor, roleSettings, customTaskEditor, triggerTokenPanel, setState: (value) => {state=value;token="test-token";} };\n  window.addEventListener("beforeunload"');
 vm.runInNewContext(code,context);
 const ui=context.testUI;
 function nodes(node) { return [node,...node.children.flatMap(nodes)]; }
 function buttons(node) { return nodes(node).filter(n=>n.tagName==='button'); }
 (async()=>{
- assert.equal(ui.VIEWS.map(v=>v[0]).join(','),'chat,assets,skills,documents,logs,custom');
+ assert.equal(ui.VIEWS.map(v=>v[0]).join(','),'chat,assets,skills,documents,logs,custom,aiperm,credentials');
  let card=ui.assetCard(fixtures['/api/v1/assets'][0],fixtures['/api/v1/agents/agent1/status']);
  assert.match(card.textContent,/状态未知/); assert.match(card.textContent,/待采样/); assert.doesNotMatch(card.textContent,/缺失0%|null秒|undefined秒/);
  card=ui.assetCard(fixtures['/api/v1/assets'][0],fixtures['/api/v1/assets'][0].health);
@@ -333,5 +333,27 @@ function buttons(node) { return nodes(node).filter(n=>n.tagName==='button'); }
  context.fetch=goodFetch;await ui.assetConnectionSettings(asset);context.confirm=()=>true;let releaseRotate,rotations=0;context.fetch=async(path,options)=>{if(path.endsWith('/rotate-token')){rotations++;await new Promise(r=>releaseRotate=r);return {ok:true,text:async()=>JSON.stringify({agent_token:'fixture-only-token'})};}return goodFetch(path,options);};const rotate=buttons(document.getElementById('modal-body')).find(b=>b.textContent==='轮换 Agent 配对 token');const rotating=rotate.onclick();assert(rotate.disabled);await rotate.onclick();assert.equal(rotations,1);releaseRotate();await rotating;assert.match(document.getElementById('modal-body').textContent,/fixture-only-token/);document.getElementById('modal-close').onclick();assert.equal(document.getElementById('modal-body').textContent,'');
  let releaseLife,lifeCalls=0;context.fetch=async(path,options)=>{if(path.endsWith('/asset-ui/retire')){lifeCalls++;await new Promise(r=>releaseLife=r);return {ok:false,status:409,text:async()=>JSON.stringify({detail:'fixture conflict'})};}return goodFetch(path,options);};const retiring=ui.assetLifecycleAction(asset,'retire');await ui.assetLifecycleAction(asset,'retire');await ui.assetLifecycleAction(asset,'purge');assert.equal(lifeCalls,1);const during=ui.assetCard(asset,{});assert(buttons(during).filter(b=>b.dataset.lifecycleAsset).every(b=>b.disabled));releaseLife();await retiring;assert(buttons(ui.assetCard(asset,{})).filter(b=>b.dataset.lifecycleAsset).every(b=>!b.disabled));context.fetch=goodFetch;context.prompt=()=>null;ui.resetSession();
  }
- console.log('PASS: asset save/modal/rotation/lifecycle + chat/image/Skill/role/authority regressions; DOM fixtures, not browser acceptance');
+   // Black box: the last minutes before the machine went quiet, drawn honestly.
+ {
+ ui.resetSession();ui.setState({view:'assets',tab:'assets',roleId:'ops'});
+ const bbAsset={id:'agent1',name:'Server',connection_type:'agent',allowed_users:['reader']};
+ const sample=(seq,extra)=>Object.assign({seq,at:1000+seq*15,received_at:1000+seq*15,load1:0.5,mem_used_pct:40+seq,uptime_s:1000+seq*15,activity:'idle'},extra||{});
+ const bbBody=async(view)=>{fixtures['/api/v1/assets/agent1/blackbox?limit=60']=view;ui.assetBlackbox(bbAsset);for(let i=0;i<4;i+=1)await new Promise(r=>setImmediate(r));return document.getElementById('modal-body');};
+ let body=await bbBody({spool_id:'spool-1',samples:[sample(1),sample(2),sample(3),sample(7),sample(8)],gap_ranges:[[4,6]],samples_seen:5,oldest_seq:1,newest_seq:8,silent_for:75.4,last_sample_at:1000+8*15,
+   events:[{seq:9,at:1300,received_at:1400,kind:'agent_killed',detail:{boot_id_changed:false,last_sample:{load1:0.9,mem_used_pct:91.2,uptime_s:5000,activity:'root:build'},kernel_tail:['Out of memory: Killed process 1234 (cc1)']}}],
+   crashes:[{kind:'agent_killed',crashed_at:1300,received_at:1400,delivered:0}]});
+ assert.match(body.textContent,/1 段/);assert.match(body.textContent,/#4–#6/);assert.match(body.textContent,/缺 3 条/);
+ assert.match(body.textContent,/进程被杀/);assert.match(body.textContent,/崩溃前最后一条采样：执行任务 root · build/);
+ assert.match(body.textContent,/内核尾部 dmesg（1 行）/);assert.match(body.textContent,/Out of memory/);
+ assert.match(body.textContent,/每个 spool 对应 Agent 一次启动/);assert.match(body.textContent,/不按到达时间/);assert.doesNotMatch(body.textContent,/undefined|NaN/);
+ body=await bbBody({spool_id:'spool-2',samples:[sample(1),sample(2)],gap_ranges:[],samples_seen:2,oldest_seq:1,newest_seq:2,silent_for:30,last_sample_at:1030,
+   events:[{seq:3,at:1040,received_at:1100,kind:'host_restarted',detail:{boot_id_changed:true,last_sample:null,kernel_tail:[]}}],crashes:[]});
+ assert.match(body.textContent,/宿主机重启过/);assert.match(body.textContent,/机器重启前没来得及落采样，不补造/);assert.match(body.textContent,/内核日志/);
+ body=await bbBody({samples:[],events:[],gap_ranges:[],samples_seen:0});
+ assert.match(body.textContent,/本机尚未上报黑匣子记录或已超出保留期/);assert.match(body.textContent,/不画空图/);
+ const bbFetch=context.fetch;context.fetch=async(path,options)=>/\/blackbox/.test(path)?{ok:false,status:404,text:async()=>JSON.stringify({detail:'Asset not found'})}:bbFetch(path,options);
+ body=await bbBody({samples:[],events:[],gap_ranges:[],samples_seen:0});assert.match(body.textContent,/资产已不存在/);assert(buttons(body).some(b=>b.textContent==='重试'));
+ context.fetch=bbFetch;ui.resetSession();
+ }
+ console.log('PASS: asset save/modal/rotation/lifecycle + blackbox timeline + chat/image/Skill/role/authority regressions; DOM fixtures, not browser acceptance');
 })().catch(err=>{console.error(err);process.exitCode=1;});

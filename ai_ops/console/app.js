@@ -1913,6 +1913,12 @@
     const actions = el("div", "row");
     const edit = el("button", "ghost small", "编辑名称 / 备注"); edit.onclick = () => assetEditor(asset); actions.appendChild(edit);
     const connection = el("button", "small", asset.connection_type === "local" ? "本机设置" : "连接设置"); connection.onclick = () => assetConnectionSettings(asset).catch((err) => say(err.message, "error")); actions.appendChild(connection);
+    if (asset.connection_type === "agent") {
+      /* The black box answers a different question than the health dot: not "is it
+         alive now" but "what was it doing right before it stopped". It lives next
+         to the heartbeat evidence on the card the operator already has open. */
+      const blackbox = el("button", "ghost small", "失联前黑匣子"); blackbox.onclick = () => { assetBlackbox(asset); }; actions.appendChild(blackbox);
+    }
     const danger = el('div', 'asset-danger'); danger.setAttribute('aria-label', '资产危险操作');
     const retire = el("button", retired ? "ghost small" : "ghost danger small", retired ? "恢复" : "注销"); retire.onclick = () => assetLifecycleAction(asset, retired ? "unretire" : "retire"); (retired ? actions : danger).appendChild(retire);
     const purge = el("button", "ghost danger small", "删除"); purge.onclick = () => assetLifecycleAction(asset, "purge"); danger.appendChild(purge);
@@ -2007,6 +2013,291 @@
     const check = el("button", "ghost small", "测试已保存 SSH 连接（不执行命令）"); check.onclick = async () => { try { const result = await api('POST','/api/v1/assets/' + asset.id + '/ssh/check'); out.textContent = result.reachable ? 'SSH 握手成功（未执行命令）' : '连接失败：' + (result.error_type || '未知'); } catch (err) { out.textContent = err.message; } }; box.appendChild(save); box.appendChild(check); box.appendChild(out);
   }
 
+  /* ---------- black box: the last minutes before the machine went quiet ----------
+   * Read-only. Everything here is taken from GET /api/v1/assets/{id}/blackbox as
+   * reported; nothing is interpolated. Samples are ordered by the sequence the
+   * agent produced, so a retried upload keeps its place and a missing sequence is
+   * drawn as a hole, not bridged by a line. Event times use the machine clock
+   * (`at`); the control-plane arrival time (`received_at`) is shown only as
+   * secondary evidence of when it reached us. */
+  const ACTIVITY_FILL = { idle: 'var(--ok-soft)', busy: 'var(--accent-soft)' };
+  const BB_KIND = { agent_killed: '进程被杀 / 崩溃', host_restarted: '宿主机重启过' };
+  const BB_KIND_SHORT = { agent_killed: '被杀', host_restarted: '重启' };
+  const bbNum = (v, digits = 1) => (typeof v === 'number' && isFinite(v) ? v.toFixed(digits) : '—');
+  const bbText = (v) => (typeof v === 'string' && v ? v : '');
+  function styleAll(node, rules) { Object.keys(rules).forEach((key) => { node.style[key] = rules[key]; }); return node; }
+  function svgEl(tag, attrs, text) {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    Object.keys(attrs || {}).forEach((key) => node.setAttribute(key, attrs[key]));
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+  function bbGapText(range) {
+    const from = Array.isArray(range) ? Number(range[0]) : NaN, to = Array.isArray(range) ? Number(range[1]) : NaN;
+    if (!isFinite(from) || !isFinite(to)) return '';
+    return '#' + from + '–#' + to + '（缺 ' + Math.max(1, to - from + 1) + ' 条）';
+  }
+  function bbElapsed(seconds) {
+    if (typeof seconds !== 'number' || !isFinite(seconds) || seconds < 0) return '—';
+    let rest = Math.round(seconds); const units = [];
+    for (const [size, label] of [[86400, '天'], [3600, '小时'], [60, '分'], [1, '秒']]) {
+      const amount = Math.floor(rest / size); if (amount) units.push(amount + ' ' + label); rest -= amount * size;
+      if (units.length === 2) break;
+    }
+    return units.length ? units.join(' ') + ' 前' : '刚刚';
+  }
+  function bbActivity(value) {
+    const text = bbText(value);
+    if (!text) return { key: 'unknown', label: '未记录', hint: '采样当时没有写活动字段' };
+    if (text === 'idle') return { key: 'idle', label: '空闲', hint: '采样时没有在执行任务' };
+    const at = text.indexOf(':');
+    if (at > 0) return { key: 'busy', label: '执行任务 ' + text.slice(0, at) + ' · ' + text.slice(at + 1), hint: text };
+    return { key: 'busy', label: text, hint: text };
+  }
+  function bbStat(label, value, sub) {
+    const box = el('div', 'kv');
+    box.appendChild(el('div', 'k', label));
+    const v = el('div', 'v', value);
+    styleAll(v, { fontSize: '19px', lineHeight: '1.2' });
+    box.appendChild(v);
+    if (sub) box.appendChild(el('div', 'muted small', sub));
+    return box;
+  }
+
+  /* Sequence-per-slot timeline. A missing sequence widens a hatched band instead
+     of compressing the data, and the metric lines are broken at every hole so a
+     slope is never drawn across evidence that does not exist. */
+  function blackboxChart(samples, gapRanges, events) {
+    const W = 656, L = 34, R = 14, span = W - L - R;
+    const n = samples.length, seq0 = samples[0].seq;
+    const x = (seq) => L + span * (seq - seq0) / Math.max(1, n - 1);
+    const METRIC = 56, LOAD = 42, ACT = 22, GAP = 4;
+    const yMem = 8, yLoad = yMem + METRIC + GAP, yAct = yLoad + LOAD + GAP;
+    const H = yAct + ACT + 18;
+    const svg = svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, role: 'img', preserveAspectRatio: 'none', 'aria-label': '黑匣子采样时间线（按序号）：内存与负载曲线，断档为斜线空白，活动区显示当时在跑什么' });
+    styleAll(svg, { display: 'block', width: '100%', height: '210px' });
+    const defs = svgEl('defs');
+    const hatch = svgEl('pattern', { id: 'bb-gap', patternUnits: 'userSpaceOnUse', width: '6', height: '6', patternTransform: 'rotate(45)' });
+    hatch.appendChild(svgEl('line', { x1: '0', y1: '0', x2: '0', y2: '6', stroke: 'var(--line-strong)', 'stroke-width': '2' }));
+    defs.appendChild(hatch); svg.appendChild(defs);
+    const yMax = (ys, fallback) => Math.max(ys.some(isFinite) ? Math.max.apply(null, ys.filter(isFinite)) : 0, fallback);
+    const loadMax = yMax(samples.map((s) => s.load1), 1);
+    const memY = (v) => yMem + METRIC - METRIC * Math.min(100, Math.max(0, v)) / 100;
+    const loadY = (v) => yLoad + LOAD - LOAD * Math.max(0, v) / loadMax;
+    [['var(--surface-2)', yMem, METRIC], ['var(--surface-2)', yLoad, LOAD], ['var(--surface)', yAct, ACT]].forEach(([fill, top, height]) => svg.appendChild(svgEl('rect', { x: L, y: top, width: span, height: height, fill: fill, 'vector-effect': 'non-scaling-stroke' })));
+    [yMem, yLoad].forEach((top, index) => svg.appendChild(svgEl('line', { x1: L, x2: L + span, y1: top, y2: top, stroke: 'var(--line)', 'stroke-width': '1', 'vector-effect': 'non-scaling-stroke', 'stroke-dasharray': index ? '2 3' : '' })));
+    svg.appendChild(svgEl('text', { x: L - 3, y: yMem + 9, 'text-anchor': 'end', 'font-size': '9', fill: 'var(--muted)' }, '内存 %'));
+    svg.appendChild(svgEl('text', { x: L - 3, y: memY(100) + 9, 'text-anchor': 'end', 'font-size': '9', fill: 'var(--faint)' }, '100'));
+    svg.appendChild(svgEl('text', { x: L - 3, y: memY(0) + 9, 'text-anchor': 'end', 'font-size': '9', fill: 'var(--faint)' }, '0'));
+    svg.appendChild(svgEl('text', { x: L - 3, y: yLoad + 9, 'text-anchor': 'end', 'font-size': '9', fill: 'var(--muted)' }, '负载'));
+    svg.appendChild(svgEl('text', { x: L - 3, y: yLoad + LOAD - 2, 'text-anchor': 'end', 'font-size': '9', fill: 'var(--faint)' }, '0'));
+    svg.appendChild(svgEl('text', { x: L - 3, y: yAct + 11, 'text-anchor': 'end', 'font-size': '9', fill: 'var(--muted)' }, '活动'));
+    // Missing sequences: the whole column is a hatched hole, labelled with what is not there.
+    const bySeq = new Map(samples.map((s) => [s.seq, s]));
+    (gapRanges || []).forEach((range) => {
+      if (!Array.isArray(range)) return;
+      const from = Number(range[0]), to = Number(range[1]);
+      if (!isFinite(from) || !isFinite(to) || to < from) return;
+      const left = from <= seq0 ? L : x(Math.max(seq0, from - 1)), right = to >= samples[n - 1].seq ? L + span : x(Math.min(samples[n - 1].seq, to + 1));
+      const width = Math.max(6, right - left);
+      const node = svgEl('rect', { x: Math.min(left, L + span - width), y: yMem, width: width, height: yAct + ACT - yMem, fill: 'url(#bb-gap)', stroke: 'var(--line-strong)', 'stroke-width': '1', 'vector-effect': 'non-scaling-stroke' });
+      const title = svgEl('title', {}, '序号 ' + bbGapText(range) + ' 没有记录，这段留空，未做插值');
+      node.appendChild(title); svg.appendChild(node);
+      if (width > 92) svg.appendChild(svgEl('text', { x: Math.min(left, L + span - width) + 4, y: yAct + ACT - 3, 'font-size': '9', fill: 'var(--muted)' }, '缺 ' + Math.max(1, to - from + 1) + ' 条'));
+    });
+    // Metric lines, broken at every missing sequence or missing reading.
+    const segments = []; let segment = [];
+    samples.forEach((s) => { if (segment.length && s.seq !== segment[segment.length - 1].seq + 1) { segments.push(segment); segment = []; } segment.push(s); });
+    if (segment.length) segments.push(segment);
+    const draw = (key, toY) => segments.forEach((part) => {
+      let run = [];
+      const flush = () => {
+        if (run.length > 1) svg.appendChild(svgEl('path', { d: run.map((s, i) => (i ? 'L' : 'M') + x(s.seq).toFixed(1) + ',' + toY(s[key]).toFixed(1)).join(' '), fill: 'none', stroke: key === 'mem_used_pct' ? 'var(--accent)' : 'var(--ok)', 'stroke-width': '1.6', 'vector-effect': 'non-scaling-stroke' }));
+        if (run.length === 1) svg.appendChild(svgEl('circle', { cx: x(run[0].seq), cy: toY(run[0][key]), r: '1.8', fill: key === 'mem_used_pct' ? 'var(--accent)' : 'var(--ok)' }));
+        run = [];
+      };
+      part.forEach((s) => { if (typeof s[key] === 'number' && isFinite(s[key])) run.push(s); else flush(); });
+      flush();
+    });
+    draw('mem_used_pct', memY); draw('load1', loadY);
+    // Activity runs: what the machine was doing, as contiguous blocks of sequence.
+    const step = span / Math.max(1, n - 1);
+    let runStart = 0;
+    for (let i = 1; i <= n; i += 1) {
+      const last = i === n;
+      const changed = !last && (bbActivity(samples[i].activity).key !== bbActivity(samples[runStart].activity).key || samples[i].seq !== samples[i - 1].seq + 1);
+      if (!last && !changed) continue;
+      const first = samples[runStart], lastSample = samples[i - 1], kind = bbActivity(first.activity);
+      const left = x(first.seq) - step / 2, width = Math.max(step, x(lastSample.seq) + step / 2 - left);
+      const rect = svgEl('rect', { x: Math.max(L, left), y: yAct + 2, width: Math.min(L + span, left + width) - Math.max(L, left), height: ACT - 4, fill: ACTIVITY_FILL[kind.key] || 'var(--warn-soft)' });
+      const title = svgEl('title', {}, '#' + first.seq + '–#' + lastSample.seq + ' · ' + kind.label + ' · ' + fmt(first.at) + '（机器时间）');
+      rect.appendChild(title); svg.appendChild(rect);
+      if (width * 1 >= 110) svg.appendChild(svgEl('text', { x: Math.max(L, left) + 4, y: yAct + ACT - 6, 'font-size': '9', fill: 'var(--text)' }, kind.label));
+      runStart = i;
+    }
+    // Time/sequence anchors at both edges of what is plotted.
+    svg.appendChild(svgEl('text', { x: L, y: H - 4, 'font-size': '9', fill: 'var(--muted)' }, '#' + samples[0].seq + ' · ' + fmt(samples[0].at)));
+    svg.appendChild(svgEl('text', { x: L + span, y: H - 4, 'text-anchor': 'end', 'font-size': '9', fill: 'var(--muted)' }, '#' + samples[n - 1].seq + ' · ' + fmt(samples[n - 1].at)));
+    // Life-cycle events placed by machine time, only where they fall inside the plotted window.
+    const t0 = samples[0].at, t1 = samples[n - 1].at;
+    (events || []).forEach((event) => {
+      const at = Number(event.at);
+      if (!isFinite(at) || !isFinite(t0) || !isFinite(t1)) return;
+      if (at >= t1) {
+        const tip = svgEl('polygon', { points: (L + span - 7) + ',' + yAct + ' ' + (L + span - 1) + ',' + (yAct + 7) + ' ' + (L + span - 7) + ',' + (yAct + 14), fill: 'var(--bad)' });
+        tip.appendChild(svgEl('title', {}, BB_KIND[event.kind] || event.kind || '事件' + ' · ' + fmt(at) + ' · 最后一条样本之后')); svg.appendChild(tip); return;
+      }
+      if (at < t0) return;
+      let left = samples[0];
+      for (const s of samples) { if (s.at <= at) left = s; else break; }
+      const right = bySeq.get(left.seq + 1) || left;
+      const ratio = right.at > left.at ? Math.min(1, Math.max(0, (at - left.at) / (right.at - left.at))) : 0;
+      const px = x(left.seq) + (x(right.seq) - x(left.seq)) * ratio;
+      svg.appendChild(svgEl('line', { x1: px, x2: px, y1: yMem, y2: yAct + ACT, stroke: 'var(--bad)', 'stroke-width': '1', 'stroke-dasharray': '3 2', 'vector-effect': 'non-scaling-stroke' }));
+      const marker = svgEl('circle', { cx: px, cy: yMem, r: '3', fill: 'var(--bad)' });
+      marker.appendChild(svgEl('title', {}, (BB_KIND[event.kind] || event.kind || '事件') + ' · ' + fmt(at) + '（机器时间）')); svg.appendChild(marker);
+    });
+    return svg;
+  }
+
+  function bbUptime(seconds) {
+    if (typeof seconds !== 'number' || !isFinite(seconds) || seconds < 0) return '—';
+    let rest = Math.round(seconds); const parts = [];
+    for (const [size, label] of [[86400, '天'], [3600, '小时'], [60, '分']]) { const amount = Math.floor(rest / size); if (amount && parts.length < 2) parts.push(amount + ' ' + label); rest -= amount * size; }
+    return parts.length ? parts.join(' ') : rest + ' 秒';
+  }
+  function blackboxPanel(asset, view) {
+    const data = view || {};
+    const samples = Array.isArray(data.samples) ? data.samples : [];
+    const events = Array.isArray(data.events) ? data.events : [];
+    const crashes = Array.isArray(data.crashes) ? data.crashes : [];
+    const gaps = Array.isArray(data.gap_ranges) ? data.gap_ranges : [];
+    const panel = el('div', 'blackbox');
+    const retired = !!(asset && (asset.retired || asset.retired_at));
+    if (retired) panel.appendChild(el('p', 'muted small', '该资产已注销：以下为注销前保留的黑匣子记录，不会再更新。'));
+    if (!samples.length && !events.length && !crashes.length) {
+      panel.appendChild(el('p', 'empty-state', '本机尚未上报黑匣子记录或已超出保留期。'));
+      panel.appendChild(el('p', 'muted small', '黑匣子记录由 Agent 在本机持续写入、随心跳补传，控制面按保留期清理；SSH 资产和未开启该功能的旧版 Agent 不会产生记录。这里不画空图，也不会用其它数据推算“当时在做什么”。'));
+      return panel;
+    }
+    const last = samples.length ? samples[samples.length - 1] : null;
+    const lastEvent = events.length ? events.slice().sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0))[0] : null;
+    const lateOf = (s) => { const delta = Number(s.received_at) - Number(s.at); return isFinite(delta) ? delta : null; };
+    const deltas = samples.map(lateOf).filter((v) => v !== null).sort((a, b) => a - b);
+    const median = deltas.length ? deltas[Math.floor(deltas.length / 2)] : 0;
+    const lateThreshold = Math.max(90, median + 90);
+    const isLate = (s) => { const delta = lateOf(s); return delta !== null && delta > lateThreshold; };
+    const lateCount = samples.filter(isLate).length;
+    const gapMissing = gaps.reduce((total, range) => total + (Array.isArray(range) ? Math.max(1, Number(range[1]) - Number(range[0]) + 1) : 0), 0);
+    const kills = events.filter((e) => e.kind === 'agent_killed').length, restarts = events.filter((e) => e.kind === 'host_restarted').length;
+    if (data.spool_id) panel.appendChild(el('p', 'resource-id', 'spool ' + data.spool_id + ' · 每个 spool 对应 Agent 一次启动，历史不跨 spool 混合'));
+
+    const stats = el('div');
+    styleAll(stats, { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '10px', margin: '6px 0 12px' });
+    stats.appendChild(bbStat('最后一次记录', lastEvent ? fmt(lastEvent.at) : '—', lastEvent && !last ? '上一次运行留下的生命周期事件，没有采样' : (last ? '机器本地时钟 · 序号 #' + last.seq : '')));
+    stats.appendChild(bbStat('距最后一次上报', typeof data.silent_for === 'number' ? bbElapsed(data.silent_for) : '—', typeof data.silent_for === 'number' ? '按控制面收到最后一条样本的时刻计算（' + fmt(Date.now() / 1000 - data.silent_for) + '）' : '从没收到过样本'));
+    const act = bbActivity(last ? last.activity : null);
+    stats.appendChild(bbStat('当时在做什么', last ? act.label : (lastEvent ? '未记录' : '—'), last ? '内存 ' + bbNum(last.mem_used_pct) + '% · 负载 ' + bbNum(last.load1, 2) : (lastEvent ? '机器重启前没来得及落采样' : '')));
+    stats.appendChild(bbStat('断档', gaps.length ? gaps.length + ' 段' : '连续', gaps.length ? gaps.map(bbGapText).join('；') : '本窗口内采样序号连续'));
+    stats.appendChild(bbStat('崩溃事件', events.length ? [kills ? '被杀 ' + kills : '', restarts ? '重启 ' + restarts : ''].filter(Boolean).join(' · ') : '无', events.length ? '向下展开看内核尾部' : (crashes.length ? '仅有服务端入库记录' : '本窗口没有非正常退出事件')));
+    panel.appendChild(stats);
+
+    if (samples.length) {
+      panel.appendChild(blackboxChart(samples, gaps, events));
+      const legend = el('p', 'muted small', '按 Agent 产生顺序（序号）排列，机器时间 ' + fmt(samples[0].at) + ' → ' + fmt(last.at) + '；横轴按序号等分，不按到达时间。斜线空白是确实没有记录的序号区间，曲线在缺口处断开，不做插值；红线为崩溃事件（机器时间）。' + (gaps.length ? ' 缺口：' + gaps.map(bbGapText).join('；') + '，共缺 ' + gapMissing + ' 条。' : ''));
+      panel.appendChild(legend);
+    }
+    if (!samples.length) panel.appendChild(el('p', 'muted small', '本窗口只有生命周期事件，没有采样：必要时直接看下方事件里的“最后一条样本”。'));
+
+    if (samples.length) {
+      const detail = el('details', 'turn-details');
+      const summary = el('summary', '', '逐条到达证据（' + samples.length + ' 条' + (lateCount ? ' · ' + lateCount + ' 条晚到' : '') + '）');
+      detail.appendChild(summary);
+      detail.appendChild(el('p', 'muted small', '机器时间 at 是采样时刻，到达时间 received_at 是控制面收到的时刻。补传会让后者晚很多；这里晚到按本批其它样本的常见延迟判读（> ' + Math.round(lateThreshold) + ' 秒），不用绝对时钟判断，避免主机时钟偏差被误读成晚到。'));
+      const rows = samples.slice().reverse().map((s) => [s.seq, fmt(s.at), s.received_at === null || s.received_at === undefined ? '—' : fmt(s.received_at), (() => { const delta = lateOf(s); return delta === null ? '—' : (isLate(s) ? '晚到 ' : '') + Math.round(delta) + ' 秒'; })(), bbNum(s.mem_used_pct) + '%', bbNum(s.load1, 2), bbActivity(s.activity).label]);
+      detail.appendChild(table(['序号', '机器时间 at', '控制面收到 received_at', '到达延迟', '内存', '负载 1 分钟', '当时活动'], rows));
+      detail.appendChild(el('p', 'muted small', '最后收到的样本在本机时间 ' + fmt(data.last_sample_at) + '；silent_for 由服务端按收到时刻计算，页面不会再自己推算一遍。'));
+      panel.appendChild(detail);
+    }
+
+    if (events.length || crashes.length) {
+      const section = el('section');
+      section.appendChild(el('h4', '', '非正常退出事件（按机器时间）'));
+      section.appendChild(el('p', 'muted small', '事件在本次 Agent 启动时判定：boot_id 未变是进程被杀 / 崩溃，变了是宿主机重启。'));
+      const matched = new Set();
+      events.slice().sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0)).forEach((event, index) => {
+        const at = Number(event.at), detail = event.detail || {};
+        const hit = crashes.find((c, i) => !matched.has(i) && c.kind === event.kind && Math.abs((Number(c.crashed_at) || 0) - (isFinite(at) ? at : 0)) < 1);
+        if (hit) matched.add(crashes.indexOf(hit));
+        const box = el('details', 'turn-details');
+        box.open = index === 0;
+        const title = el('summary', '');
+        title.appendChild(el('strong', '', (BB_KIND[event.kind] || event.kind || '未知事件') + ' · ' + fmt(isFinite(at) ? at : 0)));
+        title.appendChild(el('span', 'muted small', ' · ' + (hit ? (hit.delivered ? '已推送 Webhook' : '未推送 Webhook') : '未见对应推送记录')));
+        title.appendChild(el('span', 'small', hit ? '  已合并同一事件的服务端入库记录' : ''));
+        box.appendChild(title);
+        box.appendChild(el('p', 'small', '序号 #' + (event.seq === null || event.seq === undefined ? '—' : event.seq) + ' · 机器时间 ' + fmt(isFinite(at) ? at : 0) + ' · 控制面收到 ' + fmt(event.received_at) + '（补传会晚很多，事件时间以机器时钟为准）'));
+        box.appendChild(el('p', 'small', 'boot_id 变化：' + (detail.boot_id_changed === true ? '是（宿主机重启）' : detail.boot_id_changed === false ? '否（机器还活着，进程被杀）' : '未记录')));
+        const prior = detail.last_sample;
+        box.appendChild(el('p', 'small', prior ? '崩溃前最后一条采样：' + bbActivity(prior.activity).label + ' · 内存 ' + bbNum(prior.mem_used_pct) + '% · 负载 ' + bbNum(prior.load1, 2) + ' · 已运行 ' + bbUptime(prior.uptime_s) : '崩溃前最后一条采样：无（机器重启前没来得及落采样，不补造）'));
+        const tail = Array.isArray(detail.kernel_tail) ? detail.kernel_tail.filter((line) => typeof line === 'string') : [];
+        if (tail.length) {
+          const evidence = el('details', 'turn-details');
+          evidence.appendChild(el('summary', '', '内核尾部 dmesg（' + tail.length + ' 行）'));
+          const pre = el('pre', 'mono small', tail.join('\n'));
+          styleAll(pre, { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', maxHeight: '260px', overflow: 'auto', background: 'var(--surface-2)', padding: '8px 10px', borderRadius: '8px', margin: '4px 0' });
+          evidence.appendChild(pre);
+          evidence.appendChild(el('p', 'muted small', 'Agent 启动时抓取的 dmesg 尾部；读取被拒时会写明原因，不是错误。'));
+          box.appendChild(evidence);
+        } else box.appendChild(el('p', 'muted small', '本次未采集到内核日志（dmesg 可能不可读或为空）。'));
+        section.appendChild(box);
+      });
+      const leftovers = crashes.filter((c, i) => !matched.has(i));
+      if (leftovers.length) {
+        const more = el('details', 'turn-details');
+        more.appendChild(el('summary', 'small', '另有 ' + leftovers.length + ' 条服务端崩溃入库记录不在当前 spool 的时间线内'));
+        leftovers.forEach((c) => more.appendChild(el('p', 'small', (BB_KIND[c.kind] || c.kind || '未知') + ' · 机器时间 ' + fmt(c.crashed_at) + ' · 控制面收到 ' + fmt(c.received_at) + ' · ' + (c.delivered ? '已推送 Webhook' : '未推送 Webhook'))));
+        section.appendChild(more);
+      }
+      panel.appendChild(section);
+    }
+    panel.appendChild(el('p', 'muted small', '只读视图：数据取自 Agent 本机记录，控制面按保留期清理；本页没有写入操作。采样间隔 15 秒，序号在同一个 spool 内不回退。'));
+    return panel;
+  }
+
+  let blackboxAsset = null, blackboxGeneration = 0;
+  async function assetBlackbox(asset, into) {
+    if (!asset) return;
+    blackboxAsset = asset; blackboxGeneration += 1;
+    const generation = blackboxGeneration, host = into || el('div');
+    const mount = () => { host.textContent = ''; modalContent('黑匣子 · ' + (asset.name || asset.id) + ' · 失联前最后几分钟', host); host.appendChild(resourceIdentity(asset.id)); };
+    if (!into) mount(); else { host.textContent = ''; }
+    /* modalContent opens a new generation themselves; capture ours *after* mounting,
+       otherwise the guard below always looks stale and the panel never appears. */
+    const modalAt = modalGeneration;
+    const status = el('p', 'muted small', '读取黑匣子…'); host.appendChild(status);
+    try {
+      const view = await api('GET', '/api/v1/assets/' + encodeURIComponent(asset.id) + '/blackbox?limit=60');
+      if (generation !== blackboxGeneration) return;
+      if (!into && (modalAt !== modalGeneration || !host.isConnected)) return;
+      status.remove ? status.remove() : (status.hidden = true);
+      host.appendChild(blackboxPanel(asset, view));
+    } catch (err) {
+      if (generation !== blackboxGeneration) return;
+      if (!into && (modalAt !== modalGeneration || !host.isConnected)) return;
+      status.remove ? status.remove() : (status.hidden = true);
+      const refused = err.status === 401 || err.status === 403;
+      const gone = err.status === 404;
+      host.appendChild(el('p', 'error small', gone ? '资产已不存在（可能已注销或删除），黑匣子记录不可读取。'
+        : refused ? '登录已失效或没有查看该资产的权限（' + (err.status === 401 ? '401 未登录' : '403 无权限') + '），请重新登录后重试。'
+        : '黑匣子读取失败：' + (err.status ? 'HTTP ' + err.status + ' · ' : '') + err.message));
+      if (gone) host.appendChild(el('p', 'muted small', '已注销的资产保留原记录直到被删除；删除后服务端不再保留。'));
+      const retry = el('button', 'ghost small', '重试');
+      retry.onclick = () => { assetBlackbox(asset, into); };
+      host.appendChild(retry);
+    }
+  }
+
   function heartbeatDialog(asset) {
     const box = el("div");
     const exact = asset.health && asset.health.heartbeat && asset.health.heartbeat.metric === "heartbeat_attempt_receipt";
@@ -2031,7 +2322,11 @@
         after = result.next_after; more.textContent = result.items.length < 100 ? "已到末尾" : "继续加载"; more.disabled = result.items.length < 100;
       } catch (err) { rows.appendChild(el("p", "error", err.message)); more.disabled = false; }
     };
-    box.appendChild(rows); box.appendChild(more); modalContent("心跳日志 · " + asset.name, box); more.onclick();
+    box.appendChild(rows); box.appendChild(more); modalContent("心跳日志 · " + asset.name, box);
+    if (asset.connection_type === "agent") {
+      const jump = el("button", "ghost small", "查看失联前黑匣子（最后几分钟）"); jump.onclick = () => assetBlackbox(asset); box.appendChild(jump);
+    }
+    more.onclick();
   }
 
   async function loadLocalConnector(host) {

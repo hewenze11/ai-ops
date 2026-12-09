@@ -1,64 +1,90 @@
-"""Read-mostly console surface: static assets plus the few list endpoints the
-Web UI needs that were not otherwise exposed.
+"""Read-mostly console surface: the built web UI plus the few list endpoints
+the UI needs that were not otherwise exposed.
 
-Two deliberate boundaries:
+Three deliberate boundaries:
 
-* Static assets are served WITHOUT the admin credential. The HTML/CSS/JS carry
-  no secret, and the page is useless without a token the operator types in. The
-  token itself is only ever sent in the ``Authorization`` header by the page.
+* The UI is served WITHOUT the admin credential. The HTML/JS carry no secret,
+  and the page is useless without a token the operator supplies; that token is
+  only ever sent in the ``Authorization`` header by the page itself.
 * The console adds no new authority. Its endpoints either list data that an
   admin endpoint already governs (``/api/v1/roles``, ``/api/v1/console/tasks``)
   or aggregate existing admin reads. Nothing here can execute a command.
+* The UI is a prebuilt single-page app committed under ``ai_ops/console_web``
+  (source in ``console/``), so an installed wheel serves it with no Node
+  toolchain. Assets carry a content hash in their file name and are therefore
+  immutable; the shell names those hashes and is never cached.
 """
 import hashlib
 import json
+from pathlib import Path
 
 from fastapi import Depends, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse
 
-ASSETS = {
-    "index.html": "text/html; charset=utf-8",
-    "app.css": "text/css; charset=utf-8",
-    "app.js": "application/javascript; charset=utf-8",
-}
+SHELL = "index.html"
+ASSET_DIR = "assets"
+# The SPA fallback must not answer these with HTML: a missing endpoint has to
+# look like a missing endpoint, not like a page that quietly rendered nothing.
+RESERVED = {"api", "healthz", "docs", "redoc", "openapi.json", "governance"}
 
 
 def console_dir():
-    from pathlib import Path
-    return Path(__file__).resolve().parent / "console"
+    return Path(__file__).resolve().parent / "console_web"
 
 
 def install_console(app, transaction, audit, admin):
-    # Hash the actual installed package resources, not a manually bumped release
-    # number. A fresh HTML entry point must never select a previous UI bundle.
+    # Hash the shell that is actually installed, not a hand-bumped release
+    # number: a fresh entry point must never advertise a stale UI revision.
     root = console_dir()
-    revision = hashlib.sha256(b"".join(
-        name.encode() + b"\0" + (root / name).read_bytes()
-        for name in sorted(ASSETS)
-    )).hexdigest()[:16]
-    headers = {"Cache-Control": "no-store", "X-AI-Ops-UI-Revision": revision}
+    shell = root / SHELL
+    revision = hashlib.sha256(shell.read_bytes()).hexdigest()[:16]
+    html_headers = {"Cache-Control": "no-store", "X-AI-Ops-UI-Revision": revision}
+    immutable = {"Cache-Control": "public, max-age=31536000, immutable"}
+
+    def page():
+        return FileResponse(shell, media_type="text/html; charset=utf-8", headers=html_headers)
 
     @app.get("/", include_in_schema=False)
     def index():
-        html = (root / "index.html").read_text(encoding="utf-8")
-        html = html.replace("__AI_OPS_UI_REVISION__", revision)
-        return HTMLResponse(html, headers=headers)
+        return page()
 
-    @app.get("/assets/{requested_revision}/{filename}", include_in_schema=False)
-    def versioned_asset(requested_revision: str, filename: str):
-        if requested_revision != revision or filename not in ("app.css", "app.js"):
-            raise HTTPException(404, "UI asset version not found; reload the page")
-        return FileResponse(root / filename, media_type=ASSETS[filename], headers={**headers, "Cache-Control": "public, max-age=31536000, immutable"})
+    @app.get("/assets/{filename:path}", include_in_schema=False)
+    def asset(filename: str):
+        base = (root / ASSET_DIR).resolve()
+        path = (base / filename).resolve()
+        # A traversal attempt resolves outside the asset directory and is treated
+        # exactly like a file that does not exist.
+        if base not in path.parents or not path.is_file():
+            raise HTTPException(404)
+        return FileResponse(path, headers=immutable)
 
-    # Existing open clients may still request the old fixed URL. Keep it valid
-    # but prohibit reuse of an obsolete response on subsequent visits.
-    @app.get("/assets/app.css", include_in_schema=False)
-    def styles():
-        return FileResponse(root / "app.css", media_type=ASSETS["app.css"], headers=headers)
+    # Root-level files the shell or a crawler asks for by exact name.
+    for _name, _media in (("favicon.ico", "image/x-icon"),
+                          ("robots.txt", "text/plain; charset=utf-8")):
+        if not (root / _name).is_file():
+            continue
 
-    @app.get("/assets/app.js", include_in_schema=False)
-    def script():
-        return FileResponse(root / "app.js", media_type=ASSETS["app.js"], headers=headers)
+        def _root_file(name=_name, media=_media):
+            return FileResponse(root / name, media_type=media,
+                                headers={"Cache-Control": "public, max-age=3600"})
+
+        app.get("/" + _name, include_in_schema=False)(_root_file)
+
+    @app.middleware("http")
+    async def single_page(request, call_next):
+        # A middleware, not a `/{path:path}` route: a catch-all route would have
+        # to be registered after every other route in the app, and any router
+        # added later would silently be shadowed by it. Waiting for a 404 breaks
+        # nothing that already matched.
+        response = await call_next(request)
+        path = request.url.path
+        if (response.status_code == 404 and request.method in ("GET", "HEAD")
+                and path.split("/", 2)[1] not in RESERVED
+                and not path.startswith("/assets")):
+            # Every client-side route (/machines/bb1, /runs/42, ...) is answered
+            # by the same shell; the router decides what to draw from the URL.
+            return page()
+        return response
 
     @app.get("/api/v1/roles", dependencies=[Depends(admin)])
     def list_roles(include_retired: bool = False):

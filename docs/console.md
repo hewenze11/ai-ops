@@ -8,24 +8,30 @@
 - **只读优先**：这一版的目标是让运维**亲眼看到后端跑起来**——聊天、审批、任务/轮次/
   告警/审计可见。**角色与资产注册仍是管理员 API 操作**（不是 Web 向导），符合既有
   「资产供给是部署动作」的边界。
-- **零依赖、零构建**：单个 `index.html` + `app.css` + `app.js`，原生 JS，不引入框架
-  和打包器。这样镜像不增加 node 工具链，也不会引入前端依赖供应链。
-- **后端内嵌**：由 `ai_ops/console.py` 用 `FileResponse` 直接托管静态文件，与主服务
-  同进程、同端口。
+- **构建时零工具链**：控制台是预构建好的单页应用，产物（壳页面 + 带内容哈希的
+  bundle）随包提交在 `ai_ops/console_web/`，安装/运行都不需要 Node。源码在仓库
+  根目录 `console/`（React 19 + TanStack Start + Tailwind），只在改前端时才需要
+  构建，见下文「构建」。
+- **后端内嵌**：由 `ai_ops/console.py` 用 `FileResponse` 托管，与主服务同进程、
+  同端口。`/assets/*` 一年不可变缓存（文件名带哈希），壳页面 `no-store`，客户端
+  路由（`/machines/bb1` 这类）由壳页面接住。
 
 ## 凭据处理（重要）
 
-- 管理员 token **只存在于当前标签页的内存变量**里。**不写** localStorage /
-  sessionStorage / cookie / URL。刷新或关闭标签页即失效；**其他标签页读不到**。
-- 页面通过 `Authorization: Bearer` 头调用既有管理员接口；**静态资源本身不需要凭据**，
-  所以 `GET /` 公开可见，但**没有任何数据接口可以在无凭据时返回内容**。
-- 这是刻意的取舍：把"浏览器里放一个长期凭据"这件危险的事降到最低，代价是每次刷新
-  要重新粘贴 token。后续若做登录，应引入会话/短期凭据，而不是把 token 存起来。
+- **现状（React 控制台）**：管理员 token 存在 `localStorage` 的
+  `ai-ops.admin-token`，因此刷新、重开标签页都不用重新粘贴。代价是任何能在这个
+  源上执行脚本的东西都能读到它——这依赖「前端不引入不可信 HTML」这一条成立，
+  而它由 React 的默认转义 + 不使用 `dangerouslySetInnerHTML` 保证。
+- 历史：原生 JS 那一版**只存在当前标签页内存**里，刷新即失效、别的标签页读不到。
+  换成 SPA 时为了让刷新可用改成了 `localStorage`，这是一次有意识的取舍；若要收回，
+  改成 `sessionStorage` 即可（刷新保留、关标签页清除），一行改动。
+- 页面通过 `Authorization: Bearer` 头调用既有管理员接口；**静态资源本身不需要
+  凭据**，所以 `GET /` 公开可见，但**没有任何数据接口可以在无凭据时返回内容**。
 
 ## 前端安全姿态
 
-- 所有动态内容用 `textContent` 插入，**绝不 `innerHTML`**。告警 payload、命令输出、
-  文档正文都是不可信数据，不可能借控制台注标注入。
+- 所有动态内容由 React 渲染并默认转义，**不使用 `dangerouslySetInnerHTML`**。告警
+  payload、命令输出、文档正文都是不可信数据，不可能借控制台注标注入。
 - 控制台**不伪造执行结果**：它只照实渲染后端返回的状态，包括 `unknown` 和
   `awaiting_approval`——不会把"已提交"显示成"已成功"。
 
@@ -65,19 +71,39 @@
   设 `AI_OPS_BIND=0.0.0.0`——**只有当主机不对公网可达时才这么做**。
 - 默认监听回环，符合"先别把管理面暴露出去"的保守默认。
 
+## 构建（只在改前端时）
+
+```bash
+cd console && npm install          # 或 bun install
+AI_OPS_CONSOLE_PRESET=static npx vite build
+# 产物在 console/.output/public：_shell.html + assets/
+# 复制到包里，_shell.html 改名为 index.html
+```
+
+`AI_OPS_CONSOLE_PRESET` 有三个值：`static`（进产品包，默认部署形态）、`node`
+（独立 Node 进程 + `/api` 代理，用于单独跑控制台）、不设（nitro 默认云端预设）。
+构建完必须把 `console/.output/public` 同步到 `ai_ops/console_web/`，否则服务端
+还在发旧 bundle——这是最容易忘、也最像"改了没效果"的一步。
+
+壳页面里的字体来自 Google Fonts，离线或受限网络下会回退到本地字体栈，不影响功能。
+
 ## 尚未实现（明确边界）
 
 - **在线编辑子集之外仍走管理员 API/CLI**：agent token 轮换、SSH 密钥、角色模型配置
   不在浏览器里改（见 docs/management.md）。
-- **并发编辑冲突检测**未做（后写覆盖，有修订号可对比）。
-- 前后端分离、前端框架、TypeScript、组件库均未引入——这一版刻意不引入。
+- 并发编辑冲突检测**未做**（后写覆盖，有修订号可对比）。
 - 登录/会话/多用户/权限分级均未做：控制台是**单管理员凭据**的运维面。
+- 前端没有 i18n，界面文案直接写在组件里。
+- 前端代码有两个测试文件、一套 tsc/vitest 检查；没有 e2e，也没有视觉回归基线。
 - 飞书/微信的**真实出站发送与平台签名校验**属部署侧，本仓不内置也不宣称已验证。
 
 ## 测试
 
-`tests/test_console.py`（4 项）：静态资源公开且非空、脚本内**不得含凭据**、
-所有数据接口无凭据时 401/403、角色列表与任务列表、总览计数与缺口清单。
+`tests/test_console.py`：静态资源公开且非空、壳页面不缓存、所有数据接口无凭据时
+401/403、客户端路由回落到壳页面、未知 `/api` 路径返回 404 而不是 HTML、路径穿越
+不泄露源码。`tests/test_console_release.py`：壳页面引用的 bundle 必须都存在、
+`/api` 代理与 revision 头。`tests/test_doctor.py`：`ai-ops doctor` 检查 wheel 里
+壳页面、bundle 与权限页三者齐全。
 
 本地：`pytest` 188 通过 / 1 跳过（Windows 文件锁下 skip 的备份恢复用例，见下）。
 

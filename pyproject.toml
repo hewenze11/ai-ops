@@ -24,7 +24,12 @@ ai-ops-doctor = "ai_ops.doctor:main"
 include = ["ai_ops*"]
 
 [tool.setuptools.package-data]
-"ai_ops.console" = ["*.html", "*.css", "*.js"]
+# The console ships prebuilt: the shell, its hashed assets and the small root
+# files. `.output` is not in the wheel, so a machine without Node still gets a
+# working page.
+"ai_ops" = ["console_web/*.html", "console_web/*.ico", "console_web/*.txt",
+               "console_web/assets/*.js", "console_web/assets/*.css",
+               "console_web/assets/*"]
 # The governance bundle lives one level deeper. Without this line the wheel
 # ships the workbench but not the permission console, and every install that
 # does not run from the source tree answers /governance with a 503 -- the

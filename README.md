@@ -47,7 +47,7 @@ Agent 脚本会创建两个最小权限账号（`aiops_read` 只读、`aiops_ops
 - 五段Linux风格Cron、IANA时区、未来触发时间预览；定时器通过HTTP调用统一trigger接口。
 - 持久化定时投递箱、重试去重、配置快照、暂停/删除保留历史。
 - 统一角色轮次队列：聊天、触发/定时输入及手工命令共享角色顺序；一轮支持多次模型/工具交互。
-- **Web 控制台第一版**：后端内嵌的零依赖静态页（`ai_ops/console/`），只读优先。凭据只存标签页内存、不落浏览器存储；访问 `/` 即可打开。见 [docs/console.md](docs/console.md)。
+- **Web 控制台**：预构建单页应用（源码 `console/`，产物 `ai_ops/console_web/`），由后端同端口托管，访问 `/` 即可打开；安装与运行都不需要 Node。见 [docs/console.md](docs/console.md)。
 - **消息渠道第一层**：飞书/企业微信/微信共用同一角色的记忆与串行队列；一次性配对码绑定身份，按身份隔离出站。见 [docs/channels.md](docs/channels.md)。
 - **告警结果外推**：Alertmanager 是第一棒（原始告警），AI Ops 是第二棒（AI 排查后的结论）——推的是“结论”不是“原始告警”。一个 Webhook 覆盖飞书/钉钉/企微/Slack/Discord（按 URL 主机自动识别）；持久化 outbox + 有界重试；**SSRF 防护**为安全底线。可配置**控制台深链**（`console_url`）：结论尾部带“查看 / 继续对话”链接（`#turn=<id>`），在 IM 里点开就回到对应轮次——不造 App，用现成 IM 加一个跳转。见 [docs/alert-webhook.md](docs/alert-webhook.md)。
 - **管理写入面**：控制台可改名/备注资产/允许账号、编辑文档、创建角色、注册资产、创建/编辑定制任务，以及管理并注入本地 Skills（Skill 是数据不是代码）。一次性凭据只在创建时出示。见 [docs/management.md](docs/management.md)。

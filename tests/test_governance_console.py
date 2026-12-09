@@ -157,7 +157,7 @@ def test_governance_and_legacy_console_hash_separately():
     """
     from ai_ops import console as legacy
 
-    assert legacy.ASSETS.keys() == {"index.html", "app.css", "app.js"}
+    assert legacy.SHELL == "index.html"
     assert governance_console.HASHED == ("index.html", "app.css", "app.js")
     # Same filenames, different directories: the hashes must come from
     # different roots, so the modules must not share a directory helper.

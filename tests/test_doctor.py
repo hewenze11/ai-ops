@@ -146,19 +146,32 @@ def test_a_free_port_passes():
     assert doctor.check_port('127.0.0.1', port).level == doctor.OK
 
 
-def test_a_wheel_without_the_governance_bundle_is_caught(tmp_path):
-    (tmp_path / 'console').mkdir()
-    (tmp_path / 'console' / 'index.html').write_text('x')
+def test_a_wheel_without_the_console_bundle_is_caught(tmp_path):
+    (tmp_path / 'console_web').mkdir()
+    (tmp_path / 'console_web' / 'index.html').write_text('x')
     report = doctor.check_console_assets(str(tmp_path))
     assert report.level == doctor.FAIL
     assert 'governance' in report.message
 
 
-def test_a_complete_bundle_passes(tmp_path):
-    for relative in ('console/index.html', 'console/governance/index.html'):
+def test_a_shell_without_its_hashed_bundles_is_caught(tmp_path):
+    """The shell naming bundles that did not ship renders a blank page."""
+    for relative in ('console_web/index.html', 'console/governance/index.html'):
         path = tmp_path / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('x')
+    report = doctor.check_console_assets(str(tmp_path))
+    assert report.level == doctor.FAIL
+    assert 'assets' in report.message
+
+
+def test_a_complete_bundle_passes(tmp_path):
+    for relative in ('console_web/index.html', 'console/governance/index.html'):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('x')
+    (tmp_path / 'console_web' / 'assets').mkdir()
+    (tmp_path / 'console_web' / 'assets' / 'index-abc123.js').write_text('x')
     assert doctor.check_console_assets(str(tmp_path)).level == doctor.OK
 
 

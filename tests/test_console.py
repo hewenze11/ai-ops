@@ -6,6 +6,7 @@ These tests pin the two properties that matter most for an admin surface:
 * every data endpoint the console calls still requires the admin credential and
   rejects an anonymous caller.
 """
+import re
 import tempfile
 from pathlib import Path
 
@@ -31,17 +32,46 @@ def test_index_and_assets_are_public_and_nonempty():
     client = make_client()
     page = client.get("/")
     assert page.status_code == 200
-    assert "AI 运维控制台" in page.text
     assert "text/html" in page.headers["content-type"]
+    assert page.headers["cache-control"] == "no-store"
 
-    css = client.get("/assets/app.css")
-    assert css.status_code == 200 and ".split" in css.text
+    # The shell names its own hashed bundles; those are the ones the browser
+    # will ask for, so they are what has to be reachable without a token.
+    assets = re.findall(r'(?:href|src)="(/assets/[^"]+)"', page.text)
+    assert assets, "shell must reference built assets"
+    for url in assets:
+        response = client.get(url)
+        assert response.status_code == 200, url
+        assert "immutable" in response.headers["cache-control"]
+        assert ADMIN.encode() not in response.content
 
-    script = client.get("/assets/app.js")
-    assert script.status_code == 200
-    # No build step, and the script must never embed a credential.
-    assert "Authorization" in script.text
-    assert ADMIN not in script.text
+
+def test_client_routes_are_answered_by_the_shell():
+    """A deep link has to work on reload, not only after in-app navigation."""
+    client = make_client()
+    shell = client.get("/").text
+    for path in ("/machines", "/machines/bb1", "/runs/42", "/logs"):
+        response = client.get(path)
+        assert response.status_code == 200, path
+        assert response.text == shell
+
+
+def test_the_spa_fallback_never_masks_a_missing_api_route():
+    client = make_client()
+    response = client.get("/api/v1/does-not-exist")
+    assert response.status_code == 404
+    assert "text/html" not in response.headers["content-type"]
+    assert client.get("/healthz").status_code == 200
+
+
+def test_asset_paths_cannot_escape_the_bundle():
+    """Traversal is answered like any other miss, never with a source file."""
+    client = make_client()
+    for path in ("/assets/%2e%2e/%2e%2e/console.py", "/assets/..%2f..%2fconsole.py",
+                 "/assets/../../console.py"):
+        response = client.get(path)
+        assert "def install_console" not in response.text
+        assert "import hashlib" not in response.text
 
 
 def test_console_data_endpoints_require_admin():

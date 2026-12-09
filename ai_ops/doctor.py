@@ -203,10 +203,17 @@ def check_console_assets(package_dir=None):
     exists so that never again takes a deploy to notice.
     """
     base = Path(package_dir) if package_dir else Path(__file__).parent
-    for relative in ('console/index.html', 'console/governance/index.html'):
+    # The console ships prebuilt: a shell plus at least one hashed bundle. The
+    # wheel once shipped a shell whose assets were missing, and only a real
+    # install noticed (every source checkout hid it).
+    required = ('console_web/index.html', 'console/governance/index.html')
+    for relative in required:
         if not (base / relative).exists():
             return Report('控制台静态资源', FAIL, '缺 %s' % relative,
                           '安装包不完整：这是 wheel 打包问题，不是配置问题；重装官方安装包')
+    if not any((base / 'console_web' / 'assets').glob('*')):
+        return Report('控制台静态资源', FAIL, 'console_web/assets 为空',
+                      '安装包不完整：前端 bundle 没有被打进 wheel；重装官方安装包')
     return Report('控制台静态资源', OK, '两个页面的静态资源都在')
 
 

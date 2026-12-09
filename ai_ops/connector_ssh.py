@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import threading
 import time
 import uuid
@@ -32,20 +33,69 @@ PREVIEWABLE_BUILTINS = frozenset({'__builtin_patch__', '__builtin_restore__',
                                  '__builtin_write__', '__builtin_append__'})
 
 
-def _preview_call(program, sftp, params):
+def _preview_call(program, sftp, params, identity=None):
     from . import filepatch
     return {'__builtin_patch__': filepatch.preview,
             '__builtin_restore__': filepatch.preview_restore,
             '__builtin_write__': filepatch.preview_write,
-            '__builtin_append__': filepatch.preview_append}[program](sftp, params)
+            '__builtin_append__': filepatch.preview_append}[program](sftp, params, identity)
 
 
-def _apply_call(program, sftp, params):
+def _apply_call(program, sftp, params, identity=None):
     from . import filepatch
     return {'__builtin_patch__': filepatch.apply,
             '__builtin_restore__': filepatch.apply_restore,
             '__builtin_write__': filepatch.apply_write,
-            '__builtin_append__': filepatch.apply_append}[program](sftp, params)
+            '__builtin_append__': filepatch.apply_append}[program](sftp, params, identity)
+
+
+def _short_run(client, command, timeout=20):
+    """Run one short command as the login account: (exit_code, out, err).
+
+    Used only for looking up an account's ids and checking that ``sudo -n`` can
+    take the rename; nothing here is part of a change set.
+    """
+    channel = client.get_transport().open_session(timeout=CONNECT_TIMEOUT)
+    channel.settimeout(timeout)
+    try:
+        channel.exec_command(command)
+        out = channel.makefile('rb').read()
+        err = channel.makefile_stderr('rb').read()
+        code = channel.recv_exit_status()
+    finally:
+        try:
+            channel.close()
+        except Exception:
+            pass
+    return code, out.decode('utf-8', 'replace'), err.decode('utf-8', 'replace')
+
+
+def _identity(client, info, run_as):
+    """Build the write identity for a file step.
+
+    Raises ``PatchRejected`` (from filepatch) when the approved account cannot
+    be looked up at all; whether ``sudo -n`` may publish is checked by the
+    caller before anything runs.
+    """
+    from . import filepatch
+    login = (info or {}).get('ssh_user')
+    if not run_as or not login or run_as == login:
+        return filepatch.Identity(login)
+    code, out, _ = _short_run(client, 'id -u %s && id -g %s' % (
+        shlex.quote(run_as), shlex.quote(run_as)))
+    fields = out.split()
+    if code != 0 or len(fields) != 2 or not all(field.isdigit() for field in fields):
+        raise filepatch.PatchRejected('WRITE_IDENTITY_UNAVAILABLE')
+    return filepatch.Identity(login, run_as, uid=int(fields[0]), gid=int(fields[1]),
+                              run=lambda command: _short_run(client, command))
+
+
+def _apply_call(program, sftp, params, identity=None):
+    from . import filepatch
+    return {'__builtin_patch__': filepatch.apply,
+            '__builtin_restore__': filepatch.apply_restore,
+            '__builtin_write__': filepatch.apply_write,
+            '__builtin_append__': filepatch.apply_append}[program](sftp, params, identity)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS asset_connections(
@@ -540,6 +590,7 @@ class ConnectorExecutor:
         sftp = None
         try:
             sftp = client.open_sftp()
+            identity = _identity(client, info, payload.get('run_as'))
             for index, (step, program, argv) in enumerate(resolved, 1):
                 if program not in PREVIEWABLE_BUILTINS:
                     result['change_report'].append({'step': index, 'action': step.get('action'),
@@ -548,7 +599,7 @@ class ConnectorExecutor:
                     continue
                 try:
                     params = step.get('params') or {}
-                    preview = _preview_call(program, sftp, params)
+                    preview = _preview_call(program, sftp, params, identity)
                 except filepatch.PatchRejected as error:
                     # The patch cannot be applied as proposed (file moved on,
                     # context missing or ambiguous). Return the reason to the
@@ -582,35 +633,58 @@ class ConnectorExecutor:
                     pass
 
     def _identity_refusal(self, resolved, payload):
-        """Refuse a file step whose run_as is not the SSH login account.
+        """Fail a change set before any step runs when run_as cannot be honoured.
 
-        SFTP has no way to switch user: the bytes would be written by the login
-        account (usually root) while the receipt, the approval card and the
-        audit all name ``run_as``. Writing as the wrong account and reporting
-        it as the right one is worse than not writing at all, so a change set
-        that contains such a step is stopped before any of it runs.
+        Over SFTP the bytes are written by the login account and only the final
+        rename is handed to ``run_as`` through ``sudo -n``. Before anything
+        runs, check that the account exists and that the login account may
+        ``sudo`` without a password: discovering that after the first step
+        already ran would report "some of it happened".
         """
         run_as = payload.get('run_as')
-        info = self._connection(payload.get('asset_id')) or {}
-        login = info.get('ssh_user')
+        info = self._connection(payload.get('asset_id'))
+        login = (info or {}).get('ssh_user')
         if not run_as or not login or run_as == login:
             return None
-        for index, (step, program, argv) in enumerate(resolved, 1):
-            if str(program).startswith('__builtin_'):
+        if not any(str(program).startswith('__builtin_') for _, program, _ in resolved):
+            # Only commands: those already run as run_as through ``_execute``.
+            return None
+        try:
+            client = _connect(info)
+        except Exception as error:
+            return {'claim_id': None, 'exit_code': None, 'stdout': '', 'stderr': '',
+                    'error_code': _classify_connect_error(error),
+                    'output_truncated': False, 'status': 'failed', 'previews': [],
+                    'change_report': []}
+        try:
+            try:
+                _identity(client, info, run_as)
+                code, _, _ = _short_run(client, 'sudo -n -u %s -- /bin/true' % shlex.quote(run_as))
+            except Exception:
+                code = None
+            if code != 0:
                 return {'claim_id': None, 'exit_code': None, 'stdout': '', 'stderr': '',
                         'error_code': 'WRITE_IDENTITY_UNAVAILABLE',
                         'output_truncated': False, 'status': 'failed', 'previews': [],
                         'change_report': [{'step': index, 'action': step.get('action'),
                                            'status': 'failed', 'exit_code': None,
-                                           'output': 'WRITE_IDENTITY_UNAVAILABLE'}]}
-        return None
+                                           'output': 'WRITE_IDENTITY_UNAVAILABLE'}
+                                          for index, (step, _, _) in enumerate(resolved, 1)
+                                          if str(step.get('program', '')).startswith('__builtin_')]}
+            return None
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
 
     def _run_builtin(self, info, step, run_as=None):
         """Run a builtin file action over SFTP.
 
-        The write lands as the SSH login account, so a step whose ``run_as``
-        names somebody else is refused (see ``_identity_refusal``) rather than
-        written by root and reported as that account.
+        The bytes are written by the login account; the rename that publishes
+        them is handed to ``run_as`` when it differs (see ``filepatch.Identity``).
+        If that cannot happen the step fails instead of leaving a root-owned file
+        reported as somebody else's.
         """
         from . import filepatch
         result = {'claim_id': None, 'exit_code': None, 'stdout': '', 'stderr': '',
@@ -631,7 +705,12 @@ class ConnectorExecutor:
         try:
             sftp = client.open_sftp()
             params = step.get('params') or {}
-            return _apply_call(step.get('program'), sftp, params)
+            try:
+                identity = _identity(client, info, run_as)
+            except filepatch.PatchRejected as error:
+                result['error_code'] = error.code
+                return result
+            return _apply_call(step.get('program'), sftp, params, identity)
         except Exception as error:
             result['error_code'] = 'PATCH_SFTP_ERROR'
             result['stderr'] = type(error).__name__

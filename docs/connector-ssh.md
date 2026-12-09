@@ -45,6 +45,32 @@ chown 10001:10001 /opt/ai-ops/connector/id_ed25519
 5. 结果写回 `tasks.result`，关闭租约，置轮次状态，写审计——与 Agent 路径同一套校验。
 6. 连接中断无法确认结果 → 上报 `unknown`，进入人工处置，绝不重放命令。
 
+## 以 `run_as` 身份写文件（SSH 资产）
+
+SFTP 没有“换用户”这回事：字节永远由**登录账号**写。所以 `file.write`/`file.patch`/
+`file.append`/`file.restore` 分两步落地：
+
+1. 登录账号把新内容写成同目录的 `.aiops-<毫秒>.tmp`，`chmod` 成原文件的模式，
+   再把属主改成 `run_as` 的 uid/gid；
+2. 只有 rename 这一步交给 `run_as`：`sudo -n -u <run_as> -- mv -f -- <临时文件> <目标>`。
+
+这样“谁有权往这个目录里放文件”（由 `run_as` 的目录权限决定）和“文件归谁”
+（由 `run_as` 决定）都真实成立，收据、审批卡片和审计里写的账号就是实际动手的账号。
+
+前置检查在**任何步骤执行之前**做：`id -u/-g <run_as>` 能解析、`sudo -n -u <run_as>
+-- /bin/true` 返回 0。任一不成立→整单 `WRITE_IDENTITY_UNAVAILABLE`，一步都不跑。
+单步执行中 rename 失败（sudoers 里没放 `mv`、目录权限不足）同样报这个码，临时文件
+会被清掉，目标文件保持原样。
+
+其它硬规则：目标文件必须属于 `run_as`（否则 `WRITE_IDENTITY_OWNER_MISMATCH`，
+和 Agent 本地路径一致）；备份仍由登录账号写进 `/var/lib/ai-ops/backups/files`、0600
+root，因为“能恢复”不应该跟着被改的文件一起换主。
+
+真机验证（209，2026-12-09）：登录 `root`、`run_as=t4ops`，改 `/srv/t4/app.conf`
+（原 `t4ops:t4ops 640`）→ 内容更新、属主和模式不变；新建 `/srv/t4/new.conf` → 属主
+`t4ops`、`644`；`run_as=ghostuser`（不存在）→ `WRITE_IDENTITY_UNAVAILABLE`，目标机
+上没有任何变化。
+
 ## 取消
 
 取消语义对齐 Agent：`queued/awaiting_approval` 直接取消；`claimed` 置 `cancel_requested_at`，连接器轮询到后终止远程进程组，回 `cancelled`；`unknown` 不可取消。

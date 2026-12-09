@@ -44,10 +44,12 @@
   ✅ 已完成（同上两笔）
 - **T4 以 `run_as` 身份写文件**：Agent 侧子进程降权、SSH 侧 `sudo -n -u <run_as>` 装临时文件再 rename。
   完成后「AI 改文件」与「AI 执行命令」的身份语义才一致。
-  ◐ Agent 侧已完成（只有 rename 在以该账号运行的子进程中执行，属主/目录权限真实生效）；
-  SSH 侧先做到「不假装」——`run_as != ssh_user` 时含文件步骤的变更集整单拒绝
-  （`WRITE_IDENTITY_UNAVAILABLE`），不再以 root 写完却报 `run_as`。
-  剩下：SSH 的临时文件 + `sudo -n -u <run_as> mv` 落位（依赖目标机的 NOPASSWD 规则）。
+  ◐ Agent 侧已完成（只有 rename 在以该账号运行的子进程中执行，属主/目录权限真实生效）。
+  SSH 侧（2026-12-09 完成）：登录账号写临时文件、`chown` 到 `run_as`，再
+  `sudo -n -u <run_as> -- mv -f` 落位；执行前先探测 `id` 与 `sudo -n`，不成立则整单
+  `WRITE_IDENTITY_UNAVAILABLE`、一步不跑；目标文件不属于 `run_as` 时
+  `WRITE_IDENTITY_OWNER_MISMATCH`。真机：`root` 登录、`run_as=t4ops` 改/建文件，
+  属主与模式均正确。
 
 验收：8 个场景回归（新建/修改/追加/删除/回滚/权限不符/目标为符号链接/非 UTF-8）
 + 真机 root 与非 root 账号各一次；全量测试不得低于 787 passed。

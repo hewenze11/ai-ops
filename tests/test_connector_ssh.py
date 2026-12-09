@@ -335,15 +335,19 @@ def test_a_file_step_for_another_account_is_refused_over_sftp(monkeypatch):
 
     Silently writing as root and reporting the run_as account would make the
     approval card, the receipt and the audit all describe a user that never
-    touched the file. Both preview and apply must refuse the same way.
+    touched the file. Over SFTP only the rename can run as that account, so
+    the change set is stopped before any step when ``sudo -n`` cannot do it.
     """
     from ai_ops import actions, connector_ssh
+    from test_filepatch import FakeSFTP
     step = actions.expand('file.write', {'path': '/etc/nginx/app.conf', 'content': 'x\n',
                                          'base_sha256': None})
     executor = connector_ssh.ConnectorExecutor.__new__(connector_ssh.ConnectorExecutor)
     executor._connection = lambda asset_id: {'ssh_user': 'root', 'host': '127.0.0.1'}
-    monkeypatch.setattr(connector_ssh, '_connect',
-                        lambda info: pytest.fail('a refused change must not connect'))
+    client = _ProbeClient({'id -u nginx && id -g nginx': (0, '101\n101\n', ''),
+                           'sudo -n -u nginx -- /bin/true': (1, '', 'sudo: a password is required')},
+                          FakeSFTP({}))
+    monkeypatch.setattr(connector_ssh, '_connect', lambda info: client)
     monkeypatch.setattr(executor, '_execute',
                         lambda *a, **k: pytest.fail('a refused change must not execute'))
 
@@ -356,6 +360,7 @@ def test_a_file_step_for_another_account_is_refused_over_sftp(monkeypatch):
         assert result['status'] == 'failed'
         assert result['error_code'] == 'WRITE_IDENTITY_UNAVAILABLE'
         assert result['change_report'][0]['action'] == 'file.write'
+    assert client.files_written == []
 
 
 def test_a_file_step_for_the_login_account_is_not_refused(monkeypatch):
@@ -384,3 +389,109 @@ def test_a_file_step_for_the_login_account_is_not_refused(monkeypatch):
     result = executor._run_change(payload, None)
     assert result['status'] == 'succeeded'
     assert result['previews'][0]['step_index'] == 1
+
+
+# --- run_as over SSH: the rename is the only step that switches account ------
+
+import io
+import shlex
+
+
+class _ProbeChannel:
+    """Answers the two probes and performs the ``sudo ... mv`` on the fake SFTP."""
+
+    def __init__(self, sftp, answers):
+        self.sftp, self.answers = sftp, answers
+        self._out = self._err = b''
+        self._code = 127
+
+    def settimeout(self, value):
+        pass
+
+    def exec_command(self, command):
+        self.command = command
+        if command.startswith('sudo -n -u nginx -- mv -f -- '):
+            parts = shlex.split(command)
+            self.sftp.posix_rename(parts[-2], parts[-1])
+            self._out, self._err, self._code = b'', b'', 0
+            return
+        code, out, err = self.answers.get(command, (127, '', 'unexpected command'))
+        self._out, self._err, self._code = out.encode(), err.encode(), code
+
+    def makefile(self, mode='rb'):
+        return io.BytesIO(self._out)
+
+    def makefile_stderr(self, mode='rb'):
+        return io.BytesIO(self._err)
+
+    def recv_exit_status(self):
+        return self._code
+
+    def close(self):
+        pass
+
+
+class _ProbeTransport:
+    def __init__(self, sftp, answers):
+        self.sftp, self.answers = sftp, answers
+
+    def open_session(self, timeout=None):
+        return _ProbeChannel(self.sftp, self.answers)
+
+
+class _ProbeClient:
+    def __init__(self, answers, sftp):
+        self.sftp, self.answers = sftp, answers
+        self.files_written = []
+
+    def get_transport(self):
+        return _ProbeTransport(self.sftp, self.answers)
+
+    def open_sftp(self):
+        return self.sftp
+
+    def close(self):
+        pass
+
+
+PROBES = {'id -u nginx && id -g nginx': (0, '101\n101\n', ''),
+          'sudo -n -u nginx -- /bin/true': (0, '', '')}
+
+
+def test_a_file_step_for_another_account_is_published_by_that_account(monkeypatch):
+    """run_as != ssh_user: bytes over SFTP, rename through sudo, owner = run_as.
+
+    The approval named an account, so the file must come out owned by it and
+    only that account may put it in the directory. If SFTP alone did the rename
+    the result would be a root-owned file reported as nginx's.
+    """
+    import hashlib
+    import stat as stat_module
+    from ai_ops import actions, connector_ssh
+    from test_filepatch import FakeSFTP, stat_result
+
+    body = b'worker_processes 1;\n'
+    path = '/etc/nginx/app.conf'
+    sftp = FakeSFTP({path: body},
+                    {path: stat_result(stat_module.S_IFREG | 0o640, 101, 101)})
+    client = _ProbeClient(PROBES, sftp)
+    monkeypatch.setattr(connector_ssh, '_connect', lambda info: client)
+    step = actions.expand('file.patch', {
+        'path': path, 'base_sha256': hashlib.sha256(body).hexdigest(),
+        'edits': [{'old_text': 'worker_processes 1;', 'new_text': 'worker_processes 4;'}]})
+    payload = {'asset_id': 'ssh-host', 'run_as': 'nginx', 'steps': [step],
+               'approval': {'payload_sha256': actions.payload_hash([step], 'ssh-host', 'nginx')}}
+    executor = connector_ssh.ConnectorExecutor.__new__(connector_ssh.ConnectorExecutor)
+    executor._connection = lambda asset_id: {'ssh_user': 'root', 'host': '127.0.0.1'}
+
+    result = executor._run_change(dict(payload, preview=True), None)
+    assert result['status'] == 'succeeded', result
+    assert '+worker_processes 4;' in result['previews'][0]['diff']
+    assert sftp.files[path] == body  # a preview writes nothing
+
+    result = executor._run_change(payload, None)
+    assert result['status'] == 'succeeded', result
+    assert sftp.files[path] == b'worker_processes 4;\n'
+    assert (sftp.attrs[path].st_uid, sftp.attrs[path].st_gid) == (101, 101)
+    assert stat_module.S_IMODE(sftp.attrs[path].st_mode) == 0o640
+    assert [name for name in sftp.files if name.endswith('.tmp')] == []

@@ -18,6 +18,7 @@ ai-ops-backup = "ai_ops.backup_cli:backup_main"
 ai-ops-restore = "ai_ops.backup_cli:restore_main"
 ai-ops-verify-backup = "ai_ops.backup_cli:verify_main"
 ai-ops-admin-token = "ai_ops.admin_cli:main"
+ai-ops-doctor = "ai_ops.doctor:main"
 
 [tool.setuptools.packages.find]
 include = ["ai_ops*"]

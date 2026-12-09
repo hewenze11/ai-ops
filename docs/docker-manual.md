@@ -45,6 +45,17 @@ curl -fsS http://127.0.0.1:8765/healthz
 AI_OPS_IMAGE=ai-ops-service:manual docker compose up -d --build
 ```
 
+发布前想跑一遍全量测试，用单独的测试镜像（不要往运行镜像里塞测试）：
+
+```sh
+docker build -f Dockerfile.test \
+  --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple .
+```
+
+测试不再放进 `Dockerfile` 的原因很实际：非 BuildKit 的 `docker build` 会按顺序
+构建目标之前的每一个阶段，默认目标是最后一个——测试阶段排在运行镜像前面，
+就变成每次构建都跑一遍全量测试（十几分钟）；排在后面，它自己又成了默认目标。
+
 默认监听Linux宿主 `127.0.0.1:8765`。在你自己的电脑开SSH隧道：
 
 ```sh

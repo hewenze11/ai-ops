@@ -1,0 +1,20 @@
+# 发布前的测试镜像：跑全量测试，不产出运行镜像。
+#
+#   docker build -f Dockerfile.test --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple .
+#
+# 为什么单独一个文件：Dockerfile 里的 test 阶段不管怎么排都会污染默认构建。
+# 非 BuildKit 的 docker build 会按顺序构建目标之前的每一个阶段，默认目标是最后
+# 一个——test 排在 runtime 前面就每次构建都跑测试（12–15 分钟），排在后面又把
+# test 变成默认目标。
+ARG PIP_INDEX_URL=https://pypi.org/simple
+FROM python:3.12-slim
+ARG PIP_INDEX_URL
+WORKDIR /src
+COPY pyproject.toml LICENSE README.md ./
+COPY ai_ops ./ai_ops
+# tests/test_rehearse_reveal.py imports scripts/rehearse_reveal.py; the docs
+# contract tests read docs/*.md. Without both, collection fails.
+COPY tests ./tests
+COPY scripts ./scripts
+COPY docs ./docs
+RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" '.[test]' && pytest -q

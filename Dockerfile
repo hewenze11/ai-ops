@@ -11,16 +11,11 @@ COPY pyproject.toml LICENSE ./
 COPY ai_ops ./ai_ops
 RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" build && python -m build --wheel
 
-FROM build AS test
-ARG PIP_INDEX_URL
-# tests/test_rehearse_reveal.py imports scripts/rehearse_reveal.py, so the test
-# stage needs that directory too; without it the whole suite fails at collection.
-COPY tests ./tests
-COPY scripts ./scripts
-# The docs-contract tests read docs/*.md and fail without them, so the test
-# stage mirrors what the repository actually contains.
-COPY docs ./docs
-RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" '.[test]' && pytest -q
+# 测试不在这里跑，见 Dockerfile.test。
+# 老的 docker builder（非 BuildKit）会按顺序构建默认目标之前的每一个阶段，默认
+# 目标是最后一个，所以只要 test 排在 runtime 前面，每次构建都会白跑一遍全量
+# 测试（12–15 分钟，改一行文案也要等）；而它排到最后又会让 test 变成默认目标。
+# 两个目标互相抵着，唯一干净的做法是拆成两个文件。
 
 # No test state, configuration, tokens or model credentials are baked in.
 FROM python:3.12-slim AS runtime

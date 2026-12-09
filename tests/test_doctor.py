@@ -255,9 +255,16 @@ def test_no_agents_at_all_is_not_a_failure(tmp_path):
 
 def test_an_agent_on_a_different_protocol_is_a_warning(tmp_path):
     path = _agents_db(tmp_path, [("a1", "web-01", "1.0", "1.0", 0)])
-    report = doctor.check_agent_versions(db_path=path, expected="1.1")
+    report = doctor.check_agent_versions(db_path=path, expected=("1.1", "1.2", "1.3"))
     assert report.level == doctor.WARN and "1.0" in report.message
-    assert doctor.check_agent_versions(db_path=path, expected="1.0") is None
+    assert doctor.check_agent_versions(db_path=path, expected=("1.0",)) is None
+
+
+def test_a_newer_agent_version_is_not_reported_as_wrong(tmp_path):
+    """1.3 against a 1.0 service is the normal combination; flagging it would
+    send the operator to downgrade an agent that is working fine."""
+    path = _agents_db(tmp_path, [("a1", "web-01", "1.0", "1.3", 0)])
+    assert doctor.check_agent_versions(db_path=path) is None
 
 
 def test_model_not_configured_is_a_warning_not_a_failure():

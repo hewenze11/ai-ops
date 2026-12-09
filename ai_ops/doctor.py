@@ -255,12 +255,16 @@ def check_agents(now=None, db_path=None, ttl=90):
 
 
 def check_agent_versions(now=None, db_path=None, ttl=90, expected=None):
-    """在线但版本对不上的 Agent，表现出来的就是“命令莫名失败”。"""
-    from .models import PROTOCOL
+    """在线但版本对不上的 Agent，表现出来的就是“命令莫名失败”。
+
+    比的是「心跳接口接不接受」，不是某个具体版本号：Agent 1.3 对着服务端 1.0
+    是完全正常的组合，把它报成需要升级会把人引到错方向。
+    """
+    from .models import AGENT_PROTOCOLS
     target = Path(db_path or os.environ.get('AI_OPS_DB') or 'data/control.db')
     if not target.exists():
         return None
-    want = expected or PROTOCOL
+    want = expected or AGENT_PROTOCOLS
     try:
         connection = sqlite3.connect('file:%s?mode=ro' % target.as_posix(), uri=True)
         connection.row_factory = sqlite3.Row
@@ -271,14 +275,14 @@ def check_agent_versions(now=None, db_path=None, ttl=90, expected=None):
             connection.close()
     except sqlite3.Error:
         return None
-    stale = [row for row in rows if row['protocol_version'] != want]
+    stale = [row for row in rows if row['protocol_version'] not in want]
     if not stale:
         return None
     return Report('Agent 版本', WARN,
-                  '%d 个 Agent 协议版本不是 %s：%s'
-                  % (len(stale), want,
+                  '%d 个 Agent 协议版本不在支持范围 %s：%s'
+                  % (len(stale), '/'.join(want),
                      '、'.join(str(row['protocol_version']) for row in stale[:3])),
-                  '升级这些主机上的 ai-ops-agent，否则新的动作会被拒绝')
+                  '这些主机的 Agent 与主服务不兼容，新动作会被拒绝；升级主服务或 Agent 使版本对齐')
 
 
 def check_model(base_url=None, key_file=None, model=None, runner=None):

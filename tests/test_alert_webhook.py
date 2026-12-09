@@ -330,3 +330,70 @@ def test_pushed_conclusion_has_no_link_when_console_url_unset():
     assert alert_notify.collect_conclusions(app.state.transaction, app.state.audit) == 1
     row = client.get("/api/v1/alert-notify/deliveries", headers=h).json()[0]
     assert "查看 / 继续对话" not in row["body"]
+
+
+# ---- 敏感命中与权限变更（游标推送） -------------------------------------
+
+def _signal_db(enabled=1):
+    import contextlib
+    import sqlite3
+    connection = sqlite3.connect(':memory:', check_same_thread=False)
+    connection.row_factory = sqlite3.Row
+    connection.executescript(alert_notify.SCHEMA)
+    connection.executescript(
+        "CREATE TABLE sensitive_hits(id TEXT PRIMARY KEY, turn_id TEXT, path TEXT,"
+        " rule_ids TEXT NOT NULL, hits INTEGER NOT NULL DEFAULT 1, asset_id TEXT);"
+        "CREATE TABLE authority_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT,"
+        " actor TEXT, reason TEXT, grant_json TEXT);")
+    connection.execute(
+        "INSERT INTO alert_notify_config(id,url,channel,enabled,console_url,created_at,updated_at)"
+        " VALUES(1,'https://example.com/hook','generic',?,NULL,0,0)", (enabled,))
+    connection.commit()
+
+    @contextlib.contextmanager
+    def transaction():
+        yield connection
+        connection.commit()
+
+    def audit(db, event, entity_id, actor, details):
+        return None
+
+    return connection, transaction, audit
+
+
+def test_a_sensitive_hit_becomes_one_push_and_only_once():
+    db, transaction, audit = _signal_db()
+    db.execute("INSERT INTO sensitive_hits(id,path,rule_ids,hits) VALUES('h1','/etc/app.conf','aws_key',2)")
+    db.commit()
+    assert alert_notify.collect_signals(transaction, audit) == 1
+    rows = db.execute("SELECT * FROM alert_notifications").fetchall()
+    assert len(rows) == 1
+    assert '敏感信息命中' in rows[0]['title']
+    assert '/etc/app.conf' in rows[0]['body'] and 'aws_key' in rows[0]['body']
+    # 同一行不会被推第二次
+    assert alert_notify.collect_signals(transaction, audit) == 0
+    db.execute("INSERT INTO sensitive_hits(id,path,rule_ids,hits) VALUES('h2','/root/.env','private_key',1)")
+    db.commit()
+    assert alert_notify.collect_signals(transaction, audit) == 1
+    assert db.execute("SELECT count(*) FROM alert_notifications").fetchone()[0] == 2
+
+
+def test_an_authority_change_is_pushed_with_who_and_why():
+    db, transaction, audit = _signal_db()
+    db.execute("INSERT INTO authority_events(turn_id,actor,reason,grant_json) "
+               "VALUES('t1','admin@example','临时提权排查磁盘','{}')")
+    db.commit()
+    assert alert_notify.collect_signals(transaction, audit) == 1
+    body = db.execute("SELECT body FROM alert_notifications").fetchone()['body']
+    assert 'admin@example' in body and '临时提权排查磁盘' in body
+
+
+def test_a_disabled_channel_does_not_backlog_signals():
+    """关闭期间的事件不推进游标的话，一开启就会瀑出一堆旧通知。"""
+    db, transaction, audit = _signal_db(enabled=0)
+    db.execute("INSERT INTO sensitive_hits(id,path,rule_ids,hits) VALUES('h1','/etc/app.conf','aws_key',1)")
+    db.commit()
+    assert alert_notify.collect_signals(transaction, audit) == 0
+    assert db.execute("SELECT count(*) FROM alert_notifications").fetchone()[0] == 0
+    assert db.execute("SELECT last_rowid FROM alert_signal_cursor WHERE kind='sensitive_hits'"
+                      ).fetchone()[0] == 1

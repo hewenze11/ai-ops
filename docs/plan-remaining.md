@@ -63,10 +63,16 @@
 - **T1 `ai-ops doctor`**：模型连通与 Key 有效性、`sudo -n` 是否免密、端口与监听、
   磁盘与 inode、SQLite `integrity_check`、admin token 文件权限、时钟偏差、Agent 在线与版本。
   输出必须是人话（「sudo 需要密码，AI 无法以 ops 身份执行」），不是堆栈。
+  ◐ 已实现：Python 版本、令牌（存在/权限/长度/环境变量）、数据库完整性与目录可写、
+  磁盘、端口、时钟、免密 sudo（容器内降为警告并说明原因）、wheel 是否带 `/governance`。
+  未实现：模型 Key 连通性探测、Agent 在线与版本（需要服务运行时信息）。
 - **T2 越权/异常外推**：`sensitive_hits`、`authority_events` 达阈值时复用 `alert_notify` 出站，
   让「出事能知道」成立，而不只是「事后能查」。
+  ✅ 已实现：游标表 `alert_signal_cursor` + `collect_signals()`，按批汇总（前 5 条样本），
+  渠道关闭时静默推进游标，开启后不瀑出旧事件；已接进通知线程。
 - **T3 文档口径**：README / SECURITY 写明「多人共用同一主服务 = 同权限，无 RBAC」，
   并说明隔离手段是部署多个主服务。
+  ✅ README「安全与恢复边界」第 12 条已写。
 
 验收：209 上制造 3 个故障（改错 Key、撤掉 sudo 免密、关掉 Agent），doctor 各给出正确人话；
 一次越权事件能推到飞书。

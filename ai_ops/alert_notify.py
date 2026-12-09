@@ -48,7 +48,32 @@ CREATE TABLE IF NOT EXISTS alert_notifications(
  last_error TEXT, created_at REAL NOT NULL, delivered_at REAL,
  UNIQUE(dedupe_key));
 CREATE INDEX IF NOT EXISTS alert_notify_pending ON alert_notifications(status,next_attempt_at);
+-- 敏感命中与权限变更没有“回合结束”这个时点，所以用游标记到哪一行已经推过。
+-- 存 rowid 而不是时间戳：同一秒内可能有多行，时间戳会漏掉或重复。
+CREATE TABLE IF NOT EXISTS alert_signal_cursor(
+ kind TEXT PRIMARY KEY, last_rowid INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL);
 """
+
+# 两类事件用游标推送：敏感命中（可能来自一条只读命令）与权限变更（一次批准）。
+# 查询里的 ? 依次是 last_rowid 与 limit；统一把游标列取名为 rowid，两表主键不同。
+SIGNAL_QUERIES = (
+    ('sensitive_hits',
+     'SELECT rowid AS rowid, path, rule_ids, asset_id, hits FROM sensitive_hits '
+     'WHERE rowid>? ORDER BY rowid LIMIT ?',
+     '[敏感信息命中]'),
+    ('authority_events',
+     'SELECT seq AS rowid, actor, reason, turn_id FROM authority_events '
+     'WHERE seq>? ORDER BY seq LIMIT ?',
+     '[权限变更]'),
+)
+SIGNAL_LABELS = {'sensitive_hits': '敏感信息命中', 'authority_events': '权限变更'}
+SIGNAL_FORMAT = {
+    'sensitive_hits': lambda row: '%s 命中 %s（%s 处）' % (
+        row['path'] or row['asset_id'] or '未知位置', row['rule_ids'], row['hits']),
+    'authority_events': lambda row: '%s %s：%s' % (
+        row['actor'], '变更了授权', (row['reason'] or '')[:80]),
+}
+
 
 # A turn that finished a conclusion for an alarm is picked up here and turned
 # into one push row. We join alarm_log -> role_turns on turn_id; a turn is ready
@@ -545,6 +570,53 @@ def deliver_pending(transaction, audit, now=None):
     return delivered
 
 
+def collect_signals(transaction, audit, now=None, limit=50):
+    """Push sensitive hits and authority changes to the same channel.
+
+    这两类事件都不会产生“回合结束”这个信号：敏感命中可能来自一条只读命令，
+    权限变更来自一次批准。没有推送的话，它们只存在于控制台的列表里，等人自己去翻。
+    游标在入队成功后推进，所以被禁用期间的事件不会在开启后一次性瀑出来。
+    """
+    now = time.time() if now is None else now
+    out = 0
+    with transaction() as db:
+        config = db.execute("SELECT * FROM alert_notify_config WHERE id=1 AND enabled=1").fetchone()
+        for kind, query, title in SIGNAL_QUERIES:
+            row = db.execute('SELECT last_rowid FROM alert_signal_cursor WHERE kind=?', (kind,)).fetchone()
+            last = row['last_rowid'] if row else 0
+            rows = db.execute(query, (last, limit)).fetchall()
+            if not rows:
+                continue
+            newest = max(int(item['rowid']) for item in rows)
+            if config is not None:
+                body = _signal_body(kind, rows)
+                channel = (config['channel'] if config['channel'] != 'auto'
+                           else classify_channel(config['url']))
+                notify_id = enqueue_notification(
+                    db, turn_id=None, dedupe_key='signal:%s:%d' % (kind, newest),
+                    url=config['url'], channel=channel, title=title, body=body)
+                if notify_id is not None:
+                    audit(db, 'alert_notify.queued', notify_id, 'service',
+                          {'kind': kind, 'rows': len(rows), 'last_rowid': newest})
+                    out += 1
+            db.execute(
+                'INSERT INTO alert_signal_cursor(kind,last_rowid,updated_at) VALUES(?,?,?) '
+                'ON CONFLICT(kind) DO UPDATE SET last_rowid=excluded.last_rowid,updated_at=excluded.updated_at',
+                (kind, newest, now))
+    return out
+
+
+def _signal_body(kind, rows):
+    """五行样本 + 总数：够判断要不要去看，不把整份清单搬进聊天窗口。"""
+    from .scrubbing import redact_text
+    lines = ['共 %d 条新的%s。' % (len(rows), SIGNAL_LABELS[kind])]
+    for item in rows[:5]:
+        lines.append('· ' + SIGNAL_FORMAT[kind](item))
+    if len(rows) > 5:
+        lines.append('…还有 %d 条，见控制台' % (len(rows) - 5))
+    return redact_text('\n'.join(lines))
+
+
 def start_alert_notify_worker(transaction, audit):
     """Background thread: deliver pending pushes. Never turns a prompt into a command."""
     import logging
@@ -557,6 +629,7 @@ def start_alert_notify_worker(transaction, audit):
         while not stop.is_set():
             try:
                 collect_conclusions(transaction, audit)
+                collect_signals(transaction, audit)
                 deliver_pending(transaction, audit)
             except Exception as e:
                 log.warning("Alert notify iteration failed: %s", type(e).__name__)

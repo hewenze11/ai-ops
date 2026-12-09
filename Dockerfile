@@ -23,8 +23,16 @@ ARG PIP_INDEX_URL
 LABEL org.opencontainers.image.source="https://github.com/hewenze11/ai-ops"
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 AI_OPS_HOST=0.0.0.0 AI_OPS_PORT=8765 AI_OPS_DB=/data/control.db
 RUN groupadd --gid 10001 aiops && useradd --uid 10001 --gid 10001 --no-create-home aiops && mkdir /data && chown aiops:aiops /data
+
+# 依赖先单独装一层（只依赖 pyproject），代码改动只会让下面那层失效。
+# 不分层的话每次改一行 Python 都要把 paramiko、cryptography 重下一遍，构建 8 分钟。
+COPY pyproject.toml ./
+RUN python -c "import sys,tomllib,pathlib; d=tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['dependencies']; sys.stdout.write(chr(10).join(d))" > /tmp/deps.txt \
+ && pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -r /tmp/deps.txt \
+ && rm /tmp/deps.txt
+
 COPY --from=build /src/dist/*.whl /tmp/wheels/
-RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" /tmp/wheels/*.whl && rm -r /tmp/wheels
+RUN pip install --no-cache-dir --no-deps /tmp/wheels/*.whl && rm -r /tmp/wheels
 USER 10001:10001
 EXPOSE 8765
 HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --retries=3 CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/healthz',timeout=2)" || exit 1

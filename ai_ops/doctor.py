@@ -219,6 +219,116 @@ def check_python():
     return Report('Python 版本', OK, text)
 
 
+def check_agents(now=None, db_path=None, ttl=90):
+    """Agent 在线与版本：AI 不动了最常见的原因，数据已经在库里。
+
+    不连 Agent、不发请求：只看 `agent_presence.last_seen` 与版本号。在线判定用
+    主服务同一个 TTL，否则 doctor 说在线、控制台说离线，两边都不信了。
+    """
+    target = Path(db_path or os.environ.get('AI_OPS_DB') or 'data/control.db')
+    if not target.exists():
+        return Report('Agent 在线', WARN, '数据库还不存在，无法判断',
+                      '先启动一次服务，让 Agent 上报心跳')
+    now = time.time() if now is None else now
+    try:
+        connection = sqlite3.connect('file:%s?mode=ro' % target.as_posix(), uri=True)
+        connection.row_factory = sqlite3.Row
+        try:
+            rows = connection.execute(
+                'SELECT p.asset_id, p.agent_version, p.protocol_version, p.last_seen, a.name '
+                'FROM agent_presence p LEFT JOIN assets a ON a.id=p.asset_id').fetchall()
+        finally:
+            connection.close()
+    except sqlite3.Error as error:
+        return Report('Agent 在线', WARN, '读不到心跳记录：%s' % error)
+    if not rows:
+        return Report('Agent 在线', OK, '没有登记任何 Agent（只用 SSH 资产时正常）')
+    silent = [row for row in rows if now - row['last_seen'] > ttl]
+    if not silent:
+        return Report('Agent 在线', OK, '%d 个 Agent 都在线' % len(rows))
+    names = '、'.join((row['name'] or row['asset_id'])[:24] for row in silent[:3])
+    extra = '' if len(silent) <= 3 else ' 等 %d 个' % len(silent)
+    return Report('Agent 在线', FAIL,
+                  '%d/%d 个 Agent 超过 %d 秒没心跳：%s%s'
+                  % (len(silent), len(rows), ttl, names, extra),
+                  '这些主机上的任务会一直排队；检查 agent 服务是否在跑（systemctl status ai-ops-agent）与网络')
+
+
+def check_agent_versions(now=None, db_path=None, ttl=90, expected=None):
+    """在线但版本对不上的 Agent，表现出来的就是“命令莫名失败”。"""
+    from .models import PROTOCOL
+    target = Path(db_path or os.environ.get('AI_OPS_DB') or 'data/control.db')
+    if not target.exists():
+        return None
+    want = expected or PROTOCOL
+    try:
+        connection = sqlite3.connect('file:%s?mode=ro' % target.as_posix(), uri=True)
+        connection.row_factory = sqlite3.Row
+        try:
+            rows = connection.execute(
+                'SELECT asset_id, protocol_version FROM agent_presence').fetchall()
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return None
+    stale = [row for row in rows if row['protocol_version'] != want]
+    if not stale:
+        return None
+    return Report('Agent 版本', WARN,
+                  '%d 个 Agent 协议版本不是 %s：%s'
+                  % (len(stale), want,
+                     '、'.join(str(row['protocol_version']) for row in stale[:3])),
+                  '升级这些主机上的 ai-ops-agent，否则新的动作会被拒绝')
+
+
+def check_model(base_url=None, key_file=None, model=None, runner=None):
+    """发一次最小请求，把“配置错了”和“网络不通”分开。
+
+    默认不跑（会花 token）。调用时只发 1 个 token 的 ping，不回显 Key，
+    也不把响应正文打出来——错误码已经能区分开。
+    """
+    from .model_client import ModelFailure, OpenAICompatible
+    if not base_url or not key_file:
+        return Report('模型连通', WARN, '没有配置模型（AI_OPS_MODEL_BASE_URL / AI_OPS_MODEL_KEY_FILE）',
+                      '不配模型照样能手动执行任务，但 AI 提不出改动；配置后再跑一次 doctor --check-model')
+    if not Path(key_file).exists():
+        return Report('模型连通', FAIL, 'Key 文件不存在：%s' % key_file,
+                      '把模型的 API Key 写进这个文件（服务只在这个路径读它）')
+    if runner is not None:
+        return runner(base_url, key_file, model)
+    try:
+        client = OpenAICompatible(base_url, key_file, timeout=15)
+    except ValueError as error:
+        return Report('模型连通', FAIL, 'Base URL 不合法：%s' % str(error)[:60],
+                      '必须是可信的 HTTPS 地址，不能带账号密码或查询参数')
+    try:
+        client.complete({'model': model or 'gpt-4o-mini',
+                         'messages': [{'role': 'user', 'content': 'ping'}],
+                         'max_tokens': 1})
+    except ModelFailure as error:
+        return _classify_model_failure(error)
+    return Report('模型连通', OK, '最小请求成功（%s）' % (model or '默认模型'))
+
+
+def _classify_model_failure(error):
+    """把 ModelFailure 翻成“是谁错了”：Key、地址、还是网络。
+
+    三者对操作者的处置完全不同，所以不能都报成“模型不可用”。
+    """
+    code = str(error)
+    if code in ('MODEL_HTTP_401', 'MODEL_HTTP_403'):
+        return Report('模型连通', FAIL, 'Key 被拒绝（%s）' % code,
+                      'Key 无效、过期或没有这个模型的权限；换一个 Key 再试')
+    if code == 'MODEL_HTTP_404':
+        return Report('模型连通', FAIL, '找不到接口或模型（%s）' % code,
+                      'Base URL 少了 /v1 或多了一层，或者模型名写错')
+    if code in ('MODEL_CREDENTIAL_UNAVAILABLE', 'MODEL_CREDENTIAL_EMPTY'):
+        return Report('模型连通', FAIL, '读不到 Key 文件内容（%s）' % code,
+                      '检查文件权限与所属用户，服务进程要能读')
+    return Report('模型连通', FAIL, '请求失败：%s' % code,
+                  '网络不通或对方返回了非 JSON；先在服务器上用 curl 试同一个地址')
+
+
 def _run(argv):
     """Run a helper command, never raising: doctor must finish all checks."""
     try:
@@ -231,7 +341,7 @@ def _run(argv):
 # --- assembling the report ---------------------------------------------------
 
 def collect(environ=None, db_path=None, host=None, port=None,
-            token_path=None, package_dir=None):
+            token_path=None, package_dir=None, check_model_flag=False):
     environ = os.environ if environ is None else environ
     reports = [
         check_python(),
@@ -245,8 +355,15 @@ def collect(environ=None, db_path=None, host=None, port=None,
         check_clock(),
         check_sudo_for_account(),
         check_console_assets(package_dir),
+        check_agents(db_path=db_path if db_path is not None
+                     else environ.get('AI_OPS_DB', 'data/control.db')),
     ]
-    extra = [check_token_env(environ)]
+    extra = [check_token_env(environ),
+             check_agent_versions(db_path=db_path if db_path is not None
+                                  else environ.get('AI_OPS_DB', 'data/control.db')),
+             check_model(environ.get('AI_OPS_MODEL_BASE_URL'),
+                         environ.get('AI_OPS_MODEL_KEY_FILE'),
+                         environ.get('AI_OPS_MODEL')) if check_model_flag else None]
     reports.extend(item for item in extra if item is not None)
     return reports
 
@@ -271,9 +388,11 @@ def main(argv=None):
     parser.add_argument('--host', default=None, help='监听地址（默认取 AI_OPS_HOST）')
     parser.add_argument('--port', default=None, help='监听端口（默认取 AI_OPS_PORT）')
     parser.add_argument('--token-file', default=None, help='管理员令牌文件')
+    parser.add_argument('--check-model', action='store_true',
+                        help='额外发一个最小模型请求（会花少量 token，默认不跑）')
     args = parser.parse_args(argv)
     reports = collect(db_path=args.db, host=args.host, port=args.port,
-                      token_path=args.token_file)
+                      token_path=args.token_file, check_model_flag=args.check_model)
     print('ai-ops doctor  %s' % time.strftime('%Y-%m-%d %H:%M:%S %z'))
     print('')
     for item in reports:

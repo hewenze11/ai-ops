@@ -209,3 +209,70 @@ def test_inside_a_container_without_sudo_is_a_warning_not_a_failure(monkeypatch)
     assert '容器' in report.message
     report = doctor.check_sudo_for_account(in_container=False)
     assert report.level == doctor.FAIL
+
+
+# ---- Agent 在线 / 版本 / 模型连通 -------------------------------------------
+
+def _agents_db(tmp_path, rows):
+    import sqlite3
+    path = tmp_path / "control.db"
+    connection = sqlite3.connect(str(path))
+    connection.executescript(
+        "CREATE TABLE assets(id TEXT PRIMARY KEY, name TEXT);"
+        "CREATE TABLE agent_presence(asset_id TEXT PRIMARY KEY, instance_id TEXT,"
+        " agent_version TEXT, protocol_version TEXT, last_seen REAL);")
+    for asset_id, name, version, protocol, last_seen in rows:
+        connection.execute("INSERT INTO assets VALUES(?,?)", (asset_id, name))
+        connection.execute("INSERT INTO agent_presence VALUES(?,?,?,?,?)",
+                           (asset_id, "i1", version, protocol, last_seen))
+    connection.commit()
+    connection.close()
+    return str(path)
+
+
+def test_an_agent_that_stopped_heartbeating_is_a_failure_with_names(tmp_path):
+    now = 1_000_000.0
+    path = _agents_db(tmp_path, [("a1", "web-01", "1.0", "1.1", now - 10),
+                                 ("a2", "db-01", "1.0", "1.1", now - 500)])
+    report = doctor.check_agents(now=now, db_path=path, ttl=90)
+    assert report.level == doctor.FAIL
+    assert "1/2" in report.message and "db-01" in report.message
+    assert "ai-ops-agent" in report.hint
+
+
+def test_all_agents_fresh_is_ok(tmp_path):
+    now = 1_000_000.0
+    path = _agents_db(tmp_path, [("a1", "web-01", "1.0", "1.1", now - 5)])
+    assert doctor.check_agents(now=now, db_path=path).level == doctor.OK
+
+
+def test_no_agents_at_all_is_not_a_failure(tmp_path):
+    path = _agents_db(tmp_path, [])
+    report = doctor.check_agents(db_path=path)
+    assert report.level == doctor.OK
+    assert "没有登记任何 Agent" in report.message
+
+
+def test_an_agent_on_a_different_protocol_is_a_warning(tmp_path):
+    path = _agents_db(tmp_path, [("a1", "web-01", "1.0", "1.0", 0)])
+    report = doctor.check_agent_versions(db_path=path, expected="1.1")
+    assert report.level == doctor.WARN and "1.0" in report.message
+    assert doctor.check_agent_versions(db_path=path, expected="1.0") is None
+
+
+def test_model_not_configured_is_a_warning_not_a_failure():
+    report = doctor.check_model(None, None, None)
+    assert report.level == doctor.WARN
+    assert "不配模型" in report.hint
+
+
+def test_a_rejected_key_says_the_key_is_the_problem():
+    """三种失败对操作者的处置不同，不能都报成“模型不可用”。"""
+    from ai_ops.model_client import ModelFailure
+    assert "Key" in doctor._classify_model_failure(ModelFailure("MODEL_HTTP_401")).message
+    assert doctor._classify_model_failure(ModelFailure("MODEL_HTTP_403")).level == doctor.FAIL
+    assert "模型" in doctor._classify_model_failure(ModelFailure("MODEL_HTTP_404")).message
+    assert "Key" in doctor._classify_model_failure(ModelFailure("MODEL_CREDENTIAL_EMPTY")).message
+    assert doctor._classify_model_failure(ModelFailure("MODEL_TRANSPORT_OR_JSON_ERROR")).level == doctor.FAIL
+
+

@@ -28,7 +28,7 @@ MAX_DIFF_LINES = 5000
 # Actions whose effect is "this file changes", and therefore need a preview
 # before a human is asked. Kept here rather than in actions.py because that
 # table is about executing, not about explaining.
-PREVIEW_ACTIONS = frozenset({'file.patch'})
+PREVIEW_ACTIONS = frozenset({'file.patch', 'file.restore'})
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS task_previews(

@@ -27,6 +27,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import posixpath
+import re
 import stat
 import time
 
@@ -76,6 +77,36 @@ def _read(sftp, path):
     if b'\x00' in data:
         raise PatchRejected('PATCH_BINARY_FILE')
     return data
+
+
+def _replace(sftp, path, attributes, payload):
+    """Write new bytes over a file, keeping its owner and mode.
+
+    Atomic on purpose: a half-written config is an outage, and the rename is
+    the only step that makes the new content visible.
+    """
+    directory = posixpath.dirname(path) or '/'
+    temporary = posixpath.join(directory, '.aiops-%d.tmp' % int(time.time() * 1000 % 1000000))
+    with sftp.open(temporary, 'wb') as handle:
+        handle.write(payload)
+        handle.flush()
+    try:
+        # Restore what the original had, before it becomes the original.
+        sftp.chmod(temporary, stat.S_IMODE(attributes.st_mode))
+        sftp.chown(temporary, attributes.st_uid, attributes.st_gid)
+    except IOError as error:
+        try:
+            sftp.remove(temporary)
+        except IOError:
+            pass
+        raise PatchRejected('PATCH_ATTRS_NOT_RESTORED:%s' % type(error).__name__)
+    if not hasattr(sftp, 'posix_rename'):
+        try:
+            sftp.remove(temporary)
+        except IOError:
+            pass
+        raise PatchRejected('PATCH_ATOMIC_RENAME_UNAVAILABLE')
+    sftp.posix_rename(temporary, path)
 
 
 def _ensure_dir(sftp, path):
@@ -184,28 +215,7 @@ def apply(sftp, params: dict) -> dict:
         payload = apply_edits(text, params.get('edits')).encode('utf-8')
 
         backup = _backup(sftp, path, data)
-        directory = posixpath.dirname(path) or '/'
-        temporary = posixpath.join(directory, '.aiops-%d.tmp' % int(time.time() * 1000 % 1000000))
-        with sftp.open(temporary, 'wb') as handle:
-            handle.write(payload)
-            handle.flush()
-        try:
-            # Restore what the original had, before it becomes the original.
-            sftp.chmod(temporary, stat.S_IMODE(attributes.st_mode))
-            sftp.chown(temporary, attributes.st_uid, attributes.st_gid)
-        except IOError as error:
-            try:
-                sftp.remove(temporary)
-            except IOError:
-                pass
-            raise PatchRejected('PATCH_ATTRS_NOT_RESTORED:%s' % type(error).__name__)
-        if not hasattr(sftp, 'posix_rename'):
-            try:
-                sftp.remove(temporary)
-            except IOError:
-                pass
-            raise PatchRejected('PATCH_ATOMIC_RENAME_UNAVAILABLE')
-        sftp.posix_rename(temporary, path)
+        _replace(sftp, path, attributes, payload)
     except PatchRejected as error:
         report['error_code'] = error.code
         return report
@@ -219,4 +229,95 @@ def apply(sftp, params: dict) -> dict:
         'stdout': 'patched %s: %d edit(s), %d -> %d bytes; base %s; result %s; backup %s'
                   % (path, len(params.get('edits') or []), len(data), len(payload),
                      str(base)[:12], result_sha[:12], backup)})
+    return report
+
+
+# --- undo: file.restore -----------------------------------------------------
+#
+# A backup is only usable if it is the one that was taken before the change:
+# its name carries the first 12 hex characters of its content, and the params
+# carry the full hash, so a backup that was replaced or truncated after the
+# fact cannot be restored "successfully" into the wrong content.
+
+BACKUP_ID = re.compile(r'^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}-[A-Za-z0-9._-]{1,128}$')
+
+
+def _backup_path(sftp, backup_id):
+    if not isinstance(backup_id, str) or not BACKUP_ID.match(backup_id):
+        raise PatchRejected('RESTORE_BACKUP_ID_INVALID')
+    path = posixpath.join(BACKUP_DIR, backup_id)
+    try:
+        attributes = sftp.lstat(path)
+    except IOError:
+        raise PatchRejected('RESTORE_BACKUP_MISSING')
+    if stat.S_ISLNK(attributes.st_mode):
+        raise PatchRejected('RESTORE_BACKUP_SYMLINK')
+    if not stat.S_ISREG(attributes.st_mode):
+        raise PatchRejected('RESTORE_BACKUP_NOT_FILE')
+    return path
+
+
+def _restore_inputs(sftp, params):
+    """Check both sides of the undo and return what each one holds."""
+    path = params.get('path')
+    if not isinstance(path, str) or not path.startswith('/'):
+        raise PatchRejected('PATCH_PATH_INVALID')
+    try:
+        attributes = sftp.lstat(path)
+    except IOError:
+        raise PatchRejected('PATCH_TARGET_MISSING')
+    if stat.S_ISLNK(attributes.st_mode):
+        raise PatchRejected('PATCH_SYMLINK')
+    if not stat.S_ISREG(attributes.st_mode):
+        raise PatchRejected('PATCH_TARGET_NOT_FILE')
+    data = _read(sftp, path)
+    if hashlib.sha256(data).hexdigest() != params.get('base_sha256'):
+        raise PatchRejected('PATCH_BASE_MISMATCH')
+    backup = _backup_path(sftp, params.get('backup_id'))
+    payload = _read(sftp, backup)
+    if hashlib.sha256(payload).hexdigest() != params.get('backup_sha256'):
+        raise PatchRejected('RESTORE_BACKUP_MISMATCH')
+    if payload == data:
+        raise PatchRejected('PATCH_NO_CHANGE')
+    try:
+        text = data.decode('utf-8')
+        restored = payload.decode('utf-8')
+    except UnicodeDecodeError:
+        raise PatchRejected('PATCH_NOT_UTF8')
+    return path, attributes, data, text, payload, restored, backup
+
+
+def preview_restore(sftp, params: dict) -> dict:
+    """What undoing to a backup would change, without changing it."""
+    path, attributes, data, text, payload, restored, backup = _restore_inputs(sftp, params)
+    diff, added, removed = _diff(path, text, restored)
+    return {'path': path, 'base_sha256': params.get('base_sha256'),
+            'result_sha256': hashlib.sha256(payload).hexdigest(),
+            'diff': diff, 'added': added, 'removed': removed,
+            'file_mode': '%04o' % stat.S_IMODE(attributes.st_mode),
+            'file_size': len(data), 'truncated': False, 'backup': backup}
+
+
+def apply_restore(sftp, params: dict) -> dict:
+    """Put a backup back in place. The current content is backed up first, so
+    the undo is itself undoable."""
+    report = {'status': 'failed', 'exit_code': None, 'stdout': '', 'stderr': '',
+              'error_code': None, 'output_truncated': False}
+    try:
+        path, attributes, data, text, payload, restored, backup = _restore_inputs(sftp, params)
+        keep = _backup(sftp, path, data)
+        _replace(sftp, path, attributes, payload)
+    except PatchRejected as error:
+        report['error_code'] = error.code
+        return report
+    except IOError as error:
+        report['error_code'] = 'PATCH_SFTP_ERROR'
+        report['stderr'] = type(error).__name__
+        return report
+    report.update({
+        'status': 'succeeded', 'exit_code': 0,
+        'stdout': 'restored %s from %s: %d -> %d bytes; base %s; result %s; previous %s'
+                  % (path, params.get('backup_id'), len(data), len(payload),
+                     str(params.get('base_sha256'))[:12],
+                     hashlib.sha256(payload).hexdigest()[:12], keep)})
     return report

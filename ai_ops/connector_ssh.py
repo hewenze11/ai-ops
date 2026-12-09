@@ -516,13 +516,16 @@ class ConnectorExecutor:
         try:
             sftp = client.open_sftp()
             for index, (step, program, argv) in enumerate(resolved, 1):
-                if program != '__builtin_patch__':
+                if program not in ('__builtin_patch__', '__builtin_restore__'):
                     result['change_report'].append({'step': index, 'action': step.get('action'),
                                                     'status': 'previewed', 'exit_code': None,
                                                     'output': 'not executed during preview'})
                     continue
                 try:
-                    preview = filepatch.preview(sftp, step.get('params') or {})
+                    params = step.get('params') or {}
+                    preview = (filepatch.preview_restore(sftp, params)
+                               if program == '__builtin_restore__'
+                               else filepatch.preview(sftp, params))
                 except filepatch.PatchRejected as error:
                     # The patch cannot be applied as proposed (file moved on,
                     # context missing or ambiguous). Return the reason to the
@@ -569,7 +572,7 @@ class ConnectorExecutor:
         if info is None:
             result['error_code'] = 'CONNECTION_NOT_CONFIGURED'
             return result
-        if step.get('program') != '__builtin_patch__':
+        if step.get('program') not in ('__builtin_patch__', '__builtin_restore__'):
             result['error_code'] = 'BUILTIN_NOT_SUPPORTED_OVER_SSH:' + str(step.get('program'))[:40]
             return result
         try:
@@ -581,7 +584,10 @@ class ConnectorExecutor:
         sftp = None
         try:
             sftp = client.open_sftp()
-            return filepatch.apply(sftp, step.get('params') or {})
+            params = step.get('params') or {}
+            if step.get('program') == '__builtin_restore__':
+                return filepatch.apply_restore(sftp, params)
+            return filepatch.apply(sftp, params)
         except Exception as error:
             result['error_code'] = 'PATCH_SFTP_ERROR'
             result['stderr'] = type(error).__name__

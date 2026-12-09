@@ -96,6 +96,21 @@ ACTIONS: dict[str, dict] = {
         'build': lambda p: [p['path']],
         'identity': lambda p: 'file:' + p['path'],
     },
+    # Undo. Restores one file from the copy taken before an earlier change, so
+    # a bad patch has a way back. It is not a privileged escape hatch: the
+    # backup must be one this platform wrote (its name carries the hash of its
+    # content), both the current file and the backup are hash-checked, and the
+    # diff goes through the same approval gate as any other file change.
+    'file.restore': {
+        'summary': 'Restore one file from a backup of an earlier change',
+        'risk': 'high',
+        'auto_approvable': False,
+        'program': '__builtin_restore__',
+        'params': {'path': 'path', 'base_sha256': 'sha256',
+                   'backup_id': 'backup_id', 'backup_sha256': 'sha256'},
+        'build': lambda p: [p['path']],
+        'identity': lambda p: 'file:' + p['path'],
+    },
     'log.rotate': {
         'summary': 'Truncate a log file that is safe to truncate',
         'risk': 'low',
@@ -158,6 +173,11 @@ MAX_OUTPUT = 2000
 MAX_EDITS = 20
 MAX_EDIT_BYTES = 256 * 1024
 SHA256 = re.compile(r'^[0-9a-f]{64}$')
+# A backup is one file inside the host's backup directory, named by the moment
+# it was taken and the hash of what it holds. Only that shape may be named:
+# anything a path parser could read as a directory or a traversal is refused
+# here, so ``../x`` never reaches a filesystem call.
+BACKUP_ID = re.compile(r'^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}-[A-Za-z0-9._-]{1,128}$')
 
 
 class ChangeRejected(ValueError):
@@ -194,6 +214,11 @@ def _check_param(kind, value, field):
         value = _check_text(value, 64, field)
         if not SHA256.match(value):
             raise ChangeRejected('SHA256_INVALID:' + field)
+        return value
+    if kind == 'backup_id':
+        value = _check_text(value, 160, field)
+        if not BACKUP_ID.match(value):
+            raise ChangeRejected('BACKUP_ID_INVALID:' + field)
         return value
     if kind == 'edits':
         return _check_edits(value, field)

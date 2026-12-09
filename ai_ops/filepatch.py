@@ -321,3 +321,159 @@ def apply_restore(sftp, params: dict) -> dict:
                      str(params.get('base_sha256'))[:12],
                      hashlib.sha256(payload).hexdigest()[:12], keep)})
     return report
+
+
+# --- whole-file writes and appends ------------------------------------------
+#
+# ``file.write`` used to overwrite whatever was there, with no picture of what
+# it destroyed. It now carries the content it was written against (or null for
+# a new file), so it can be previewed like a patch and refused when the file
+# moved on. ``file.append`` follows the same rule: an append that is not based
+# on the current bytes silently drops somebody else's line.
+
+
+def _write_inputs(sftp, params):
+    """(attributes-or-None, current bytes, new bytes) after the base check."""
+    path = params.get('path')
+    if not isinstance(path, str) or not path.startswith('/'):
+        raise PatchRejected('PATCH_PATH_INVALID')
+    content = params.get('content')
+    if not isinstance(content, str) or '\x00' in content:
+        raise PatchRejected('PATCH_CONTENT_INVALID')
+    payload = content.encode('utf-8')
+    if len(payload) > MAX_PATCH_BYTES:
+        raise PatchRejected('PATCH_TARGET_TOO_LARGE')
+    base = params.get('base_sha256')
+    try:
+        attributes = sftp.lstat(path)
+    except IOError:
+        attributes = None
+    if attributes is not None:
+        if stat.S_ISLNK(attributes.st_mode):
+            raise PatchRejected('PATCH_SYMLINK')
+        if not stat.S_ISREG(attributes.st_mode):
+            raise PatchRejected('PATCH_TARGET_NOT_FILE')
+    if base is None:
+        # Null base means "this file must not exist yet". If it does, the
+        # create would overwrite content nobody was shown.
+        if attributes is not None:
+            raise PatchRejected('CREATE_TARGET_EXISTS')
+        data = b''
+    else:
+        if attributes is None:
+            raise PatchRejected('PATCH_TARGET_MISSING')
+        data = _read(sftp, path)
+        if hashlib.sha256(data).hexdigest() != base:
+            raise PatchRejected('PATCH_BASE_MISMATCH')
+    if payload == data:
+        raise PatchRejected('PATCH_NO_CHANGE')
+    try:
+        data.decode('utf-8')
+        content.encode('utf-8').decode('utf-8')
+    except UnicodeDecodeError:
+        raise PatchRejected('PATCH_NOT_UTF8')
+    return path, attributes, data, payload
+
+
+def preview_write(sftp, params: dict) -> dict:
+    path, attributes, data, payload = _write_inputs(sftp, params)
+    diff, added, removed = _diff(path, data.decode('utf-8'), payload.decode('utf-8'))
+    return {'path': path, 'base_sha256': params.get('base_sha256'),
+            'result_sha256': hashlib.sha256(payload).hexdigest(),
+            'diff': diff, 'added': added, 'removed': removed,
+            'file_mode': '%04o' % stat.S_IMODE(attributes.st_mode) if attributes else '0644',
+            'file_size': len(data), 'truncated': False,
+            'create': attributes is None}
+
+
+def apply_write(sftp, params: dict) -> dict:
+    report = {'status': 'failed', 'exit_code': None, 'stdout': '', 'stderr': '',
+              'error_code': None, 'output_truncated': False}
+    try:
+        path, attributes, data, payload = _write_inputs(sftp, params)
+        if attributes is None:
+            with sftp.open(path, 'wb') as handle:
+                handle.write(payload)
+                handle.flush()
+            try:
+                sftp.chmod(path, 0o644)
+            except IOError:
+                pass
+            note = 'created %s: %d bytes; result %s' % (path, len(payload),
+                                                        hashlib.sha256(payload).hexdigest()[:12])
+        else:
+            keep = _backup(sftp, path, data)
+            _replace(sftp, path, attributes, payload)
+            note = ('rewrote %s: %d -> %d bytes; base %s; result %s; backup %s'
+                    % (path, len(data), len(payload), str(params.get('base_sha256'))[:12],
+                       hashlib.sha256(payload).hexdigest()[:12], keep))
+    except PatchRejected as error:
+        report['error_code'] = error.code
+        return report
+    except IOError as error:
+        report['error_code'] = 'PATCH_SFTP_ERROR'
+        report['stderr'] = type(error).__name__
+        return report
+    report.update({'status': 'succeeded', 'exit_code': 0, 'stdout': note})
+    return report
+
+
+def _append_inputs(sftp, params):
+    path = params.get('path')
+    if not isinstance(path, str) or not path.startswith('/'):
+        raise PatchRejected('PATCH_PATH_INVALID')
+    line = params.get('line')
+    if not isinstance(line, str) or not line or '\x00' in line:
+        raise PatchRejected('PATCH_LINE_INVALID')
+    try:
+        attributes = sftp.lstat(path)
+    except IOError:
+        raise PatchRejected('PATCH_TARGET_MISSING')
+    if stat.S_ISLNK(attributes.st_mode):
+        raise PatchRejected('PATCH_SYMLINK')
+    if not stat.S_ISREG(attributes.st_mode):
+        raise PatchRejected('PATCH_TARGET_NOT_FILE')
+    data = _read(sftp, path)
+    if hashlib.sha256(data).hexdigest() != params.get('base_sha256'):
+        raise PatchRejected('PATCH_BASE_MISMATCH')
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        raise PatchRejected('PATCH_NOT_UTF8')
+    added_line = line if line.endswith('\n') else line + '\n'
+    payload = (text + added_line).encode('utf-8')
+    if len(payload) > MAX_PATCH_BYTES:
+        raise PatchRejected('PATCH_TARGET_TOO_LARGE')
+    return path, attributes, data, text, payload, added_line
+
+
+def preview_append(sftp, params: dict) -> dict:
+    path, attributes, data, text, payload, added_line = _append_inputs(sftp, params)
+    diff, added, removed = _diff(path, text, text + added_line)
+    return {'path': path, 'base_sha256': params.get('base_sha256'),
+            'result_sha256': hashlib.sha256(payload).hexdigest(),
+            'diff': diff, 'added': added, 'removed': removed,
+            'file_mode': '%04o' % stat.S_IMODE(attributes.st_mode),
+            'file_size': len(data), 'truncated': False}
+
+
+def apply_append(sftp, params: dict) -> dict:
+    report = {'status': 'failed', 'exit_code': None, 'stdout': '', 'stderr': '',
+              'error_code': None, 'output_truncated': False}
+    try:
+        path, attributes, data, text, payload, added_line = _append_inputs(sftp, params)
+        keep = _backup(sftp, path, data)
+        _replace(sftp, path, attributes, payload)
+    except PatchRejected as error:
+        report['error_code'] = error.code
+        return report
+    except IOError as error:
+        report['error_code'] = 'PATCH_SFTP_ERROR'
+        report['stderr'] = type(error).__name__
+        return report
+    report.update({'status': 'succeeded', 'exit_code': 0,
+                   'stdout': 'appended to %s: %d -> %d bytes; base %s; result %s; backup %s'
+                             % (path, len(data), len(payload),
+                                str(params.get('base_sha256'))[:12],
+                                hashlib.sha256(payload).hexdigest()[:12], keep)})
+    return report

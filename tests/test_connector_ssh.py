@@ -247,12 +247,21 @@ def test_builtin_patch_never_becomes_a_remote_command_line(monkeypatch):
     assert called['action'] == 'file.patch'
 
 
-def test_builtin_file_write_is_named_not_obscure():
+def test_builtin_writes_are_named_not_obscure():
+    """A builtin either runs over SFTP or fails with a name a reader can act on.
+
+    ``file.write`` used to be refused here outright; it now goes through the
+    same preview gate as a patch, so the execution path must at least reach the
+    connection instead of claiming the program is unsupported.
+    """
     from ai_ops import connector_ssh
     executor = connector_ssh.ConnectorExecutor.__new__(connector_ssh.ConnectorExecutor)
     result = executor._run_builtin(None, {'program': '__builtin_write__', 'params': {}})
     assert result['error_code'] == 'CONNECTION_NOT_CONFIGURED'
     result = executor._run_builtin({'host': 'x'}, {'program': '__builtin_write__', 'params': {}})
+    assert result['error_code'] == 'HOST_KEY_NOT_PINNED'
+    result = executor._run_builtin({'host': 'x'},
+                                   {'program': '__builtin_reboot__', 'params': {}})
     assert result['error_code'].startswith('BUILTIN_NOT_SUPPORTED_OVER_SSH')
 
 

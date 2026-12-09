@@ -25,6 +25,28 @@ ARCHIVE_LIMIT = 64 * 1024 * 1024
 CONNECT_TIMEOUT = 15
 LEASE_SECONDS = 300
 
+# Builtins that can be previewed over SFTP: the connector reads the real file
+# and returns a diff instead of writing. Everything else in a change set is
+# reported as previewed without running.
+PREVIEWABLE_BUILTINS = frozenset({'__builtin_patch__', '__builtin_restore__',
+                                 '__builtin_write__', '__builtin_append__'})
+
+
+def _preview_call(program, sftp, params):
+    from . import filepatch
+    return {'__builtin_patch__': filepatch.preview,
+            '__builtin_restore__': filepatch.preview_restore,
+            '__builtin_write__': filepatch.preview_write,
+            '__builtin_append__': filepatch.preview_append}[program](sftp, params)
+
+
+def _apply_call(program, sftp, params):
+    from . import filepatch
+    return {'__builtin_patch__': filepatch.apply,
+            '__builtin_restore__': filepatch.apply_restore,
+            '__builtin_write__': filepatch.apply_write,
+            '__builtin_append__': filepatch.apply_append}[program](sftp, params)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS asset_connections(
  asset_id TEXT PRIMARY KEY REFERENCES assets(id),
@@ -516,16 +538,14 @@ class ConnectorExecutor:
         try:
             sftp = client.open_sftp()
             for index, (step, program, argv) in enumerate(resolved, 1):
-                if program not in ('__builtin_patch__', '__builtin_restore__'):
+                if program not in PREVIEWABLE_BUILTINS:
                     result['change_report'].append({'step': index, 'action': step.get('action'),
                                                     'status': 'previewed', 'exit_code': None,
                                                     'output': 'not executed during preview'})
                     continue
                 try:
                     params = step.get('params') or {}
-                    preview = (filepatch.preview_restore(sftp, params)
-                               if program == '__builtin_restore__'
-                               else filepatch.preview(sftp, params))
+                    preview = _preview_call(program, sftp, params)
                 except filepatch.PatchRejected as error:
                     # The patch cannot be applied as proposed (file moved on,
                     # context missing or ambiguous). Return the reason to the
@@ -572,7 +592,7 @@ class ConnectorExecutor:
         if info is None:
             result['error_code'] = 'CONNECTION_NOT_CONFIGURED'
             return result
-        if step.get('program') not in ('__builtin_patch__', '__builtin_restore__'):
+        if step.get('program') not in PREVIEWABLE_BUILTINS:
             result['error_code'] = 'BUILTIN_NOT_SUPPORTED_OVER_SSH:' + str(step.get('program'))[:40]
             return result
         try:
@@ -585,9 +605,7 @@ class ConnectorExecutor:
         try:
             sftp = client.open_sftp()
             params = step.get('params') or {}
-            if step.get('program') == '__builtin_restore__':
-                return filepatch.apply_restore(sftp, params)
-            return filepatch.apply(sftp, params)
+            return _apply_call(step.get('program'), sftp, params)
         except Exception as error:
             result['error_code'] = 'PATCH_SFTP_ERROR'
             result['stderr'] = type(error).__name__

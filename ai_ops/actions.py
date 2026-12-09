@@ -70,7 +70,8 @@ ACTIONS: dict[str, dict] = {
         'risk': 'high',
         'auto_approvable': False,
         'program': '__builtin_write__',
-        'params': {'path': 'path', 'content': 'text'},
+        'params': {'path': 'path', 'content': 'text', 'base_sha256': 'sha256?'},
+        'optional': frozenset({'base_sha256'}),
         'build': lambda p: [p['path']],
         'identity': lambda p: 'file:' + p['path'],
     },
@@ -79,7 +80,7 @@ ACTIONS: dict[str, dict] = {
         'risk': 'high',
         'auto_approvable': False,
         'program': '__builtin_append__',
-        'params': {'path': 'path', 'line': 'text'},
+        'params': {'path': 'path', 'line': 'text', 'base_sha256': 'sha256'},
         'build': lambda p: [p['path']],
         'identity': lambda p: 'file:' + p['path'],
     },
@@ -215,6 +216,16 @@ def _check_param(kind, value, field):
         if not SHA256.match(value):
             raise ChangeRejected('SHA256_INVALID:' + field)
         return value
+    if kind == 'sha256?':
+        # Absent or null means "the target does not exist yet". A create is the
+        # only write with no content to bind the approval to, and the host
+        # refuses it if the file turns out to exist.
+        if value is None:
+            return None
+        value = _check_text(value, 64, field)
+        if not SHA256.match(value):
+            raise ChangeRejected('SHA256_INVALID:' + field)
+        return value
     if kind == 'backup_id':
         value = _check_text(value, 160, field)
         if not BACKUP_ID.match(value):
@@ -278,9 +289,11 @@ def expand(action: str, params: dict) -> dict:
     if not isinstance(params, dict):
         raise ChangeRejected('PARAMS_INVALID')
     allowed = spec['params']
-    if set(params) != set(allowed):
+    optional = spec.get('optional') or frozenset()
+    required = set(allowed) - set(optional)
+    if not required <= set(params) <= set(allowed):
         raise ChangeRejected('PARAMS_MISMATCH:' + action)
-    clean = {name: _check_param(kind, params[name], name) for name, kind in allowed.items()}
+    clean = {name: _check_param(kind, params.get(name), name) for name, kind in allowed.items()}
     argv = spec['build'](clean)
     timeout = 30 if action.startswith('service.') else 120
     return {'action': action, 'params': clean, 'program': spec['program'], 'args': argv,

@@ -1,10 +1,11 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 // The page's only router dependency is the "back to list" link. Stubbing it
 // keeps this a rendering test of the real detail component, not of the router.
 vi.mock("@tanstack/react-router", async () => {
-  const actual = await vi.importActual<typeof import("@tanstack/react-router")>("@tanstack/react-router");
+  const actual =
+    await vi.importActual<typeof import("@tanstack/react-router")>("@tanstack/react-router");
   return {
     ...actual,
     Link: ({ to, children, ...rest }: { to: string; children: React.ReactNode }) => (
@@ -98,7 +99,9 @@ describe("run detail", () => {
     expect(screen.getByText("nginx")).toBeInTheDocument();
 
     // Every previewed file gets a card named after its path.
-    expect(screen.getByRole("region", { name: "文件差异 /etc/nginx/nginx.conf" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("region", { name: "文件差异 /etc/nginx/nginx.conf" }),
+    ).toBeInTheDocument();
     const second = screen.getByRole("region", { name: "文件差异 /etc/nginx/conf.d/upstream.conf" });
     expect(second).toBeInTheDocument();
 
@@ -134,7 +137,9 @@ describe("run detail", () => {
   });
 
   it("says the task is still computing when previewing, and shows the result when done", () => {
-    const { unmount } = render(<RunDetail task={base({ state: "previewing", result: null })} reload={() => {}} />);
+    const { unmount } = render(
+      <RunDetail task={base({ state: "previewing", result: null })} reload={() => {}} />,
+    );
     // Banner copy and the state hint both say it; at least one must be present.
     expect(screen.getAllByText(/任务尚未进入审批/).length).toBeGreaterThan(0);
     unmount();
@@ -150,7 +155,9 @@ describe("run detail", () => {
             stdout: "patching nginx.conf\n",
             stderr: "context mismatch\n",
             error_code: "PATCH_CONTEXT_NOT_FOUND:42",
-            change_report: [{ step: 1, action: "file.patch", status: "failed", exit_code: 3, output: "no match" }],
+            change_report: [
+              { step: 1, action: "file.patch", status: "failed", exit_code: 3, output: "no match" },
+            ],
           },
         })}
         reload={() => {}}
@@ -161,6 +168,38 @@ describe("run detail", () => {
     expect(screen.getAllByText(/补丁在第 42 行附近找不到要替换的原文/).length).toBeGreaterThan(0);
     expect(screen.getAllByText("PATCH_CONTEXT_NOT_FOUND:42").length).toBeGreaterThan(0);
     expect(screen.getByText("patching nginx.conf", { exact: false })).toBeInTheDocument();
+  });
+
+  it("folds a 73KB-shaped params blob instead of unrolling it into the page", () => {
+    const edits = Array.from({ length: 400 }, (_, index) => ({
+      path: `/etc/nginx/conf.d/site-${index}.conf`,
+      old: `worker_processes ${index};`,
+      new: `worker_processes auto; # ${index}`,
+    }));
+    render(
+      <RunDetail
+        task={base({
+          payload: {
+            asset_id: "web-01",
+            steps: [{ action: "file.patch", params: { path: "/etc/nginx/nginx.conf", edits } }],
+          },
+        })}
+        reload={() => {}}
+      />,
+    );
+
+    // Collapsed: the summary carries the size, the payload is not in the DOM,
+    // and the step's own path param still reads inline.
+    expect(screen.getAllByText("/etc/nginx/nginx.conf").length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: /展开 第 1 步入参/ })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    expect(document.body.textContent ?? "").not.toContain("site-399.conf");
+
+    fireEvent.click(screen.getByRole("button", { name: /展开 第 1 步入参/ }));
+    expect(document.querySelector("pre")).toHaveClass("max-h-[60vh]");
+    expect(screen.getByText(/site-399\.conf/)).toBeInTheDocument();
   });
 
   it("never invents values the service did not send", () => {

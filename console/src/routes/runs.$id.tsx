@@ -15,6 +15,8 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { DiffViewer } from "@/components/DiffView";
+import { CodeBlock } from "@/components/CodeBlock";
+import { isLargeText, jsonText } from "@/lib/code-text";
 import { Notice } from "@/components/Resource";
 import { Button } from "@/components/ui/button";
 import {
@@ -171,6 +173,10 @@ function CopyValue({ value, label }: { value: string; label: string }) {
 
 // ---------------------------------------------------------------- change set
 
+/** Above this many characters a single param value is left to the folded JSON
+ *  block instead of being painted into the key/value list. */
+const INLINE_PARAM_LIMIT = 220;
+
 function ChangeSet({ task }: { task: RunTaskDetail }) {
   const steps = stepsOf(task.payload);
   const reason = task.payload?.reason ?? null;
@@ -197,6 +203,10 @@ function ChangeSet({ task }: { task: RunTaskDetail }) {
         <ol className="divide-y">
           {steps.map((step, index) => {
             const params = stepParams(step);
+            // Only a step that actually carries a wall of text gets the folded
+            // block: a plain `path: /etc/x` should look exactly as it did.
+            const paramsJson = step.params && typeof step.params === "object" ? jsonText(step.params) : "";
+            const bulky = params.some((param) => param.value.length > INLINE_PARAM_LIMIT) || isLargeText(paramsJson);
             return (
               <li key={index} className="flex gap-3 px-4 py-3">
                 <span aria-hidden className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded border border-border/80 bg-background font-mono text-[10px] text-muted-foreground">
@@ -210,14 +220,34 @@ function ChangeSet({ task }: { task: RunTaskDetail }) {
                     <span className="text-[11px] text-muted-foreground">第 {index + 1} 步</span>
                   </div>
                   {params.length > 0 ? (
-                    <dl className="mt-1.5 grid gap-x-4 gap-y-1 sm:grid-cols-2">
-                      {params.map((param) => (
-                        <div key={param.key} className="flex min-w-0 items-baseline gap-1.5 text-[12px]">
-                          <dt className="shrink-0 font-mono text-[11px] text-muted-foreground">{param.key}</dt>
-                          <dd className="min-w-0 break-all font-mono text-foreground/90">{param.value}</dd>
+                    <>
+                      <dl className="mt-1.5 grid gap-x-4 gap-y-1 sm:grid-cols-2">
+                        {params.map((param) => {
+                          // A single 73KB value (an `edits` array) must not be
+                          // painted into a `<dd>`: that is the wall that made the
+                          // page 91,904px tall. It is shown in the folded JSON
+                          // block below instead, where it costs one row.
+                          const long = param.value.length > INLINE_PARAM_LIMIT;
+                          return (
+                            <div key={param.key} className="flex min-w-0 items-baseline gap-1.5 text-[12px]">
+                              <dt className="shrink-0 font-mono text-[11px] text-muted-foreground">{param.key}</dt>
+                              <dd className="min-w-0 break-all font-mono text-foreground/90">
+                                {long ? `（${param.value.length} 字符，见下方参数块）` : param.value}
+                              </dd>
+                            </div>
+                          );
+                        })}
+                      </dl>
+                      {/* The flattened key/value list above reads well; for a step
+                          whose params carry an `edits` array it is also where 73KB
+                          of text lands, so the same params get one folded block
+                          instead of an unrolled wall. */}
+                      {bulky && paramsJson ? (
+                        <div className="mt-1.5">
+                          <CodeBlock value={paramsJson} title={`第 ${index + 1} 步入参`} language="JSON" />
                         </div>
-                      ))}
-                    </dl>
+                      ) : null}
+                    </>
                   ) : (
                     <p className="mt-1 text-[12px] text-muted-foreground">这一步没有参数。</p>
                   )}
@@ -350,32 +380,10 @@ function DecisionPanel({ task, onDone }: { task: RunTaskDetail; onDone: () => vo
 // ---------------------------------------------------------------- result
 
 function OutputBlock({ label, text }: { label: string; text: string }) {
-  const [expanded, setExpanded] = useState(false);
-  const LIMIT = 6000;
-  const long = text.length > LIMIT;
-  const shown = long && !expanded ? text.slice(0, LIMIT) : text;
-
-  return (
-    <div className="overflow-hidden rounded-lg border bg-background/60">
-      <div className="flex items-center justify-between gap-2 border-b bg-panel/40 px-3 py-1.5">
-        <span className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">{label}</span>
-        <span className="flex items-center gap-2">
-          <span className="font-mono text-[10px] text-muted-foreground/70">{text.length} 字符</span>
-          <CopyValue value={text} label={`复制 ${label}`} />
-        </span>
-      </div>
-      <pre className="max-h-72 overflow-auto px-3 py-2 font-mono text-[11.5px] leading-5 text-foreground/90 whitespace-pre-wrap break-all">
-        {shown || "（空）"}
-      </pre>
-      {long ? (
-        <div className="border-t px-3 py-1.5 text-[11px] text-muted-foreground">
-          <button type="button" onClick={() => setExpanded((value) => !value)} className="hover:text-foreground" aria-expanded={expanded}>
-            {expanded ? "收起" : `输出较长，已截断显示前 ${LIMIT} 字符 — 展开全部`}
-          </button>
-        </div>
-      ) : null}
-    </div>
-  );
+  // CodeBlock owns the fold/scroll/copy behaviour now: one implementation of
+  // "this text is too big for a page" instead of one per panel. The raw text is
+  // passed through so the line/byte count in the summary is the real one.
+  return <CodeBlock value={text} title={label} language="text" />;
 }
 
 function ResultPanel({ result }: { result: RunResult }) {

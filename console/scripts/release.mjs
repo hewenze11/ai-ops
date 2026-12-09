@@ -31,11 +31,17 @@ function fail(message) {
 
 if (!skipBuild) {
   console.log("release: building with AI_OPS_CONSOLE_PRESET=static");
-  const build = spawnSync(process.platform === "win32" ? "npx.cmd" : "npx", ["vite", "build"], {
+  // Run vite's own entry with this node binary instead of `npx`: Node 18.20+
+  // refuses to spawn a `.cmd` without a shell (EINVAL), which surfaces here as
+  // `exit null` and looks like a build failure rather than a spawn failure.
+  const vite = join(consoleDir, "node_modules", "vite", "bin", "vite.js");
+  if (!existsSync(vite)) fail("no " + vite + "; run npm install in console/ first");
+  const build = spawnSync(process.execPath, [vite, "build"], {
     cwd: consoleDir,
     stdio: "inherit",
     env: { ...process.env, AI_OPS_CONSOLE_PRESET: "static" },
   });
+  if (build.error) fail("vite build could not start: " + build.error.message);
   if (build.status !== 0) fail("vite build failed (exit " + build.status + ")");
 }
 

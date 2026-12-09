@@ -9,11 +9,18 @@
 // Two clocks are involved and they are kept apart: `at` is the machine's own
 // clock (used for every plotted point and every event time), `received_at` is
 // the control plane's clock (used only to state how late a back-fill arrived).
+//
+// And two failure modes are kept apart, because they are not the same question:
+// a missing seq is *lost data* (drawn as grey 45° stripes, line broken), while a
+// jump in `at` with seqs still adjacent is *silence* (drawn as blue horizontal
+// stripes). A killed agent produced 5m27s of silence between seq 202 and 203 with
+// no seq missing at all — the old panel said "无断档" and drew it 15s wide.
 
 import { ChevronDown, ChevronRight, TriangleAlert } from "lucide-react";
 import { useMemo, useState, type CSSProperties } from "react";
 
 import { Notice, Resource } from "@/components/Resource";
+import { timeHoles, type TimeHole } from "@/lib/blackbox-time";
 import {
   readAssetBlackbox,
   relativeTime,
@@ -195,6 +202,106 @@ function gapRanges(data: BlackBoxView, samples: BlackBoxSample[], window: Window
   return merged;
 }
 
+/** Time-hole marks. Horizontal stripes in blue: deliberately a different
+ *  pattern *and* a different hue from the grey 45° stripes that mean "these seq
+ *  numbers never arrived", so the two failures cannot be mistaken at a glance. */
+const TIME_HOLE_COLOR = "oklch(0.72 0.14 255)";
+const TIME_HOLE_STRIPES: CSSProperties = {
+  backgroundImage: `repeating-linear-gradient(0deg, ${TIME_HOLE_COLOR} 0 1.5px, transparent 1.5px 6px)`,
+  opacity: 0.45,
+};
+
+/**
+ * One mark per silence. The seq axis is untouched — the mark sits exactly on the
+ * boundary the two neighbouring seqs share — and only its *width* grows a little
+ * with the log of the duration, so 5m27s is visibly wider than 40s without
+ * pretending the x axis is time. Only the longest hole carries a printed
+ * duration; the rest keep it in the tooltip/aria-label so the chart stays legible.
+ */
+export function TimeHoleMarks({
+  holes,
+  x,
+  step,
+  withLabel = false,
+}: {
+  holes: TimeHole[];
+  x: (seq: number) => number;
+  step: number;
+  withLabel?: boolean | undefined;
+}) {
+  const longest = holes.reduce((max, hole) => Math.max(max, hole.seconds), 0);
+  return (
+    <>
+      {holes.map((hole) => {
+        const boundary = Math.min(CHART_W, Math.max(0, x(hole.toSeq) - step / 2));
+        const left = (boundary / CHART_W) * 100;
+        const width = Math.min(2.6, 0.45 + Math.log10(Math.max(2, hole.seconds)) * 0.8);
+        const label = `seq ${hole.fromSeq}→${hole.toSeq} 之间 无采样 ${duration(hole.seconds)}`;
+        return (
+          <div
+            key={`hole-${hole.fromSeq}-${hole.toSeq}`}
+            role="img"
+            aria-label={label}
+            title={label}
+            className="absolute inset-y-0"
+            style={{ left: `${left}%`, width: `${width}%`, transform: "translateX(-50%)" }}
+          >
+            <div aria-hidden className="absolute inset-0" style={TIME_HOLE_STRIPES} />
+            <div
+              aria-hidden
+              className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2"
+              style={{ backgroundColor: TIME_HOLE_COLOR }}
+            />
+            {withLabel && hole.seconds === longest ? (
+              <span
+                aria-hidden
+                className="absolute left-1/2 top-0 -translate-x-1/2 whitespace-nowrap rounded-sm border bg-background/90 px-1 py-px font-mono text-[9.5px] leading-4"
+                style={{ borderColor: TIME_HOLE_COLOR, color: TIME_HOLE_COLOR }}
+              >
+                无采样 {duration(hole.seconds)}
+              </span>
+            ) : null}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+/**
+ * The one line that keeps the two failures apart. It never says "无断档": that
+ * sentence answers "did I lose rows", which is not the same question as "was
+ * this machine silent", and conflating them is what hid a 5m27s freeze.
+ */
+export function TimeGapSummary({ gaps, holes }: { gaps: [number, number][]; holes: TimeHole[] }) {
+  const longest = holes.reduce((max, hole) => Math.max(max, hole.seconds), 0);
+  return (
+    <p className="mt-3 flex flex-wrap items-baseline gap-x-2 gap-y-1 text-[11px] leading-5 text-muted-foreground">
+      <span className="inline-flex items-baseline gap-1">
+        <span className="size-2 shrink-0 translate-y-px rounded-sm border border-border/60" style={GAP_STRIPES} aria-hidden />
+        <span>
+          丢数据 <span className="font-mono text-foreground/90 tabular-nums">{gaps.length}</span> 段（序号缺失
+          {gaps.length > 0 ? `：${gaps.slice(0, 3).map(([from, to]) => `${from}–${to}`).join("、")}${gaps.length > 3 ? " 等" : ""}` : ""}）
+        </span>
+      </span>
+      <span aria-hidden className="text-muted-foreground/40">·</span>
+      <span className="inline-flex items-baseline gap-1">
+        <span className="size-2 shrink-0 translate-y-px rounded-sm" style={TIME_HOLE_STRIPES} aria-hidden />
+        <span>
+          沉默 <span className="font-mono text-foreground/90 tabular-nums">{holes.length}</span> 段（序号连续但时间跳跃
+          {holes.length > 0 ? `，最长 ${duration(longest)}` : ""}）
+        </span>
+      </span>
+      {holes.length > 0 ? (
+        <span className="sr-only">
+          时间空洞明细：
+          {holes.map((hole) => `seq ${hole.fromSeq} 到 ${hole.toSeq} 之间无采样 ${duration(hole.seconds)}；`).join("")}
+        </span>
+      ) : null}
+    </p>
+  );
+}
+
 function GapStripes({ ranges, x, step }: { ranges: [number, number][]; x: (seq: number) => number; step: number }) {
   return (
     <>
@@ -218,7 +325,19 @@ function GapStripes({ ranges, x, step }: { ranges: [number, number][]; x: (seq: 
   );
 }
 
-function Timeline({ samples, events, gaps, window }: { samples: BlackBoxSample[]; events: BlackBoxEvent[]; gaps: [number, number][]; window: Window }) {
+function Timeline({
+  samples,
+  events,
+  gaps,
+  holes,
+  window,
+}: {
+  samples: BlackBoxSample[];
+  events: BlackBoxEvent[];
+  gaps: [number, number][];
+  holes: TimeHole[];
+  window: Window;
+}) {
   const first = samples[0];
   const newest = samples[samples.length - 1];
 
@@ -267,7 +386,7 @@ function Timeline({ samples, events, gaps, window }: { samples: BlackBoxSample[]
             preserveAspectRatio="none"
             className="absolute inset-0 h-full w-full overflow-visible"
             role="img"
-            aria-label={`按序号的时间线：${samples.length} 条采样，内存占用与 load1；缺失 ${gaps.length} 段`}
+            aria-label={`按序号的时间线：${samples.length} 条采样，内存占用与 load1；序号缺失 ${gaps.length} 段，时间空洞 ${holes.length} 段`}
           >
             {[0, 0.5, 1].map((fraction) => (
               <line
@@ -341,6 +460,7 @@ function Timeline({ samples, events, gaps, window }: { samples: BlackBoxSample[]
           </svg>
 
           <GapStripes ranges={gaps} x={x} step={step} />
+          <TimeHoleMarks holes={holes} x={x} step={step} withLabel />
         </div>
 
         <div className="flex w-10 flex-col justify-between py-0" style={{ height: CHART_H }} aria-hidden>
@@ -371,6 +491,7 @@ function Timeline({ samples, events, gaps, window }: { samples: BlackBoxSample[]
             ))}
           </div>
           <GapStripes ranges={gaps} x={x} step={step} />
+          <TimeHoleMarks holes={holes} x={x} step={step} />
         </div>
         <div className="w-10" aria-hidden />
       </div>
@@ -387,6 +508,10 @@ function Timeline({ samples, events, gaps, window }: { samples: BlackBoxSample[]
         <span className="inline-flex items-center gap-1.5">
           <span aria-hidden className="size-3 rounded-sm border border-border/60" style={GAP_STRIPES} />
           序号缺失（断线，不插值）
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span aria-hidden className="h-3 w-3 rounded-sm" style={TIME_HOLE_STRIPES} />
+          时间空洞（序号连续但时间跳跃）
         </span>
         <span className="inline-flex items-center gap-1.5">
           <span aria-hidden className="h-3 w-3 rounded-sm" style={{ backgroundColor: "var(--color-primary)", opacity: 0.85 }} />
@@ -510,7 +635,9 @@ function IncidentItem({ incident }: { incident: Incident }) {
 
 // ---------------------------------------------------------------- body
 
-function BlackBoxBody({ data }: { data: BlackBoxView }) {
+/** Exported for the test: rendering the panel would need a live service, while
+ *  this is the whole body given a payload. */
+export function BlackBoxBody({ data }: { data: BlackBoxView }) {
   useNow(10000); // keeps “N 秒前” honest while the panel stays open
 
   const samples = useMemo(() => [...data.samples].sort((a, b) => a.seq - b.seq), [data.samples]);
@@ -520,6 +647,8 @@ function BlackBoxBody({ data }: { data: BlackBoxView }) {
   const last = samples.length > 0 ? samples[samples.length - 1] : null;
   const window = sequenceWindow(data, samples);
   const gaps = gapRanges(data, samples, window);
+  const holes = useMemo(() => timeHoles(samples), [samples]);
+  const longestHole = holes.reduce((max, hole) => Math.max(max, hole.seconds), 0);
 
   const lateBy = last ? Math.round(last.received_at - last.at) : 0;
   const kinds = Array.from(new Set(incidents.map((incident) => incident.kind)));
@@ -528,7 +657,7 @@ function BlackBoxBody({ data }: { data: BlackBoxView }) {
 
   return (
     <div>
-      <dl className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+      <dl className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
         <Stat
           label="最后一次记录"
           value={last ? stamp(last.at) : "无采样"}
@@ -545,10 +674,24 @@ function BlackBoxBody({ data }: { data: BlackBoxView }) {
           sub={last ? `内存 ${pct(last.mem_used_pct)} · load1 ${last.load1} · 已运行 ${duration(last.uptime_s)}` : undefined}
         />
         <Stat
-          label="断档"
-          value={gaps.length > 0 ? `${gaps.length} 段` : "无断档"}
-          sub={gaps.length > 0 ? `缺失 seq ${gaps.slice(0, 3).map(([from, to]) => `${from}–${to}`).join("、")}${gaps.length > 3 ? " 等" : ""}` : `已收到 ${samples.length} 条采样`}
+          label="丢数据"
+          value={gaps.length > 0 ? `${gaps.length} 段` : "0 段"}
+          sub={
+            gaps.length > 0
+              ? `序号缺失：${gaps.slice(0, 3).map(([from, to]) => `${from}–${to}`).join("、")}${gaps.length > 3 ? " 等" : ""}`
+              : `已收到 ${samples.length} 条采样，序号连续`
+          }
           tone={gaps.length > 0 ? "warn" : undefined}
+        />
+        <Stat
+          label="沉默"
+          value={holes.length > 0 ? `${holes.length} 段` : "0 段"}
+          sub={
+            holes.length > 0
+              ? `序号连续但时间跳跃，最长 ${duration(longestHole)}`
+              : "没有超过预期的采样时间跳跃"
+          }
+          tone={holes.length > 0 ? "bad" : undefined}
         />
         <Stat
           label="崩溃事件"
@@ -559,7 +702,10 @@ function BlackBoxBody({ data }: { data: BlackBoxView }) {
       </dl>
 
       {samples.length > 0 && window ? (
-        <Timeline samples={samples} events={events} gaps={gaps} window={window} />
+        <>
+          <TimeGapSummary gaps={gaps} holes={holes} />
+          <Timeline samples={samples} events={events} gaps={gaps} holes={holes} window={window} />
+        </>
       ) : (
         <div className="mt-4">
           <Notice tone="warn">没有可画的采样，只有崩溃事件记录。缺失的采样不会被补出来。</Notice>
@@ -590,7 +736,9 @@ function BlackBoxBody({ data }: { data: BlackBoxView }) {
           <span className="font-mono">at</span> 是机器本机时钟，<span className="font-mono">received_at</span> 是控制面时钟。
           {lateBy > 0 ? `最后一条样本补传晚了 ${duration(lateBy)}；` : "最后一条样本随到随报；"}
           {lateTail ? `崩溃事件也是事后才到的，比它发生的时刻晚了 ${duration(Math.abs(lastIncident.receivedAt - lastIncident.at))}。` : null}
-          断档按序号判定：缺失的序号既不插值也不连线，斜纹区间就是控制面从未收到的那段时间。
+          两种情况分开算：<strong className="font-medium text-foreground/80">丢数据</strong>是序号整段没到达（斜纹，断线不插值）；
+          <strong className="font-medium text-foreground/80">沉默</strong>是序号连着但相邻两条采样相隔远超正常间隔（横向条纹），
+          控件被杀死、进程挂住的时候就会出现后者，而前者是空的。
         </p>
       </div>
 

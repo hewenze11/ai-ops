@@ -10,6 +10,8 @@ import { useState } from "react";
 import { AlertTriangle, Check, HelpCircle, KeyRound, ShieldAlert, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { CodeBlock } from "@/components/CodeBlock";
+import { jsonText } from "@/lib/code-text";
 import { field } from "@/components/ConsoleShell";
 import {
   answerAccountRequest,
@@ -146,9 +148,9 @@ export function ApprovalCardView({ card, onDone }: { card: ApprovalCard; onDone:
                 $ {step.program} {(step.args ?? []).join(" ")}
               </div>
               {step.params && Object.keys(step.params).length > 0 && (
-                <pre className="mt-1 overflow-auto whitespace-pre-wrap break-all text-[11px] text-muted-foreground">
-                  {JSON.stringify(step.params, null, 2)}
-                </pre>
+                <div className="mt-1">
+                  <CodeBlock value={jsonText(step.params)} title={`第 ${index + 1} 步参数`} language="JSON" />
+                </div>
               )}
             </div>
           ))

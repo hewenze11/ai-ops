@@ -131,6 +131,12 @@
 ## M5 宕机应对第 4–5 步（企业版）
 
 - **T1** install.sh 检查 kdump / `crashkernel` / journald `Storage=persistent`，缺失时给出可执行建议。
+  ✔ 2026-12-09：安装流程里新增「宕机取证能力检查」段（只读、不阻断）：按
+  `/etc/systemd/journald.conf` 及其 `conf.d` 的最后一条 `Storage=` 判断持久化（未配置时看
+  `/var/log/journal` 是否存在），用 `/sys/kernel/kexec_crash_loaded` + `kexec_crash_size`
+  判断 kdump 是否真的加载，缺哪项就给对应发行版的可执行命令。209 实测两项均通过
+  （`crashkernel=...128M`、`/var/log/journal` 存在）；把配置换成 `Storage=volatile`、
+  crash 文件换到不存在的路径后，两条告警与建议均按预期输出（`MISSING=2`）。
 - **T2** BMC / Redfish / 云 API connector：读类（传感器、串口日志、控制台截图）走只读工具，
   电源操作走审批——四道闸的直接应用。
 

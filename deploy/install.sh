@@ -114,6 +114,58 @@ ok "Docker 可用（$($COMPOSE version --short 2>/dev/null || echo compose)）"
 
 command -v curl >/dev/null 2>&1 || die "缺少 curl，请先安装：apt install curl"
 
+# ---------------------------------------- 1.5 宕机取证能力（只检查，不阻断）
+# 主服务的黑匣子能证明「机器什么时候死的」，但死因只存在于这台机器自己身上：
+# 内核崩溃要看 kdump，重启前的日志要看 journald 是否持久化。缺了不影响安装，
+# 但真出事时你手上只有一半证据，所以这里逐项检查并给出可执行的做法。
+step "宕机取证能力检查（可选，不影响安装）"
+FORENSIC_MISSING=0
+
+journal_storage=""
+for conf in /etc/systemd/journald.conf /etc/systemd/journald.conf.d/*.conf; do
+  [ -f "$conf" ] || continue
+  line="$(grep -hEs '^[[:space:]]*Storage[[:space:]]*=' "$conf" | tail -n 1 || true)"
+  [ -n "$line" ] && journal_storage="$(printf '%s' "$line" | sed 's/.*=[[:space:]]*//')"
+done
+case "$journal_storage" in
+  persistent) journal_persistent=1 ;;
+  volatile|runtime) journal_persistent=0 ;;
+  *) [ -d /var/log/journal ] && journal_persistent=1 || journal_persistent=0 ;;
+esac
+if [ "$journal_persistent" -eq 1 ]; then
+  ok "日志持久化：重启后 journalctl 仍能看到重启前的记录"
+else
+  FORENSIC_MISSING=$((FORENSIC_MISSING + 1))
+  warn "日志没持久化（Storage=${journal_storage:-auto}，/var/log/journal 不存在）：重启前的日志会丢"
+  printf '    开启：sudo mkdir -p /var/log/journal && sudo systemctl restart systemd-journald
+'
+fi
+
+crash_loaded="$(cat /sys/kernel/kexec_crash_loaded 2>/dev/null || echo 0)"
+crash_size="$(cat /sys/kernel/kexec_crash_size 2>/dev/null || echo 0)"
+if [ "$crash_loaded" = "1" ] && [ "${crash_size:-0}" != "0" ]; then
+  ok "崩溃转储：kdump 已加载（crashkernel 预留 ${crash_size} 字节）"
+else
+  FORENSIC_MISSING=$((FORENSIC_MISSING + 1))
+  warn "内核崩溃转储（kdump）没准备好：内核 panic 时不会留下 vmcore"
+  if command -v apt-get >/dev/null 2>&1; then
+    printf '    Debian/Ubuntu：sudo apt install kdump-tools，确认 /etc/default/grub 里有\n'
+    printf '    crashkernel=256M（或发行版默认的 crashkernel=auto），然后 sudo update-grub && sudo reboot\n'
+  elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+    printf '    RHEL/CentOS：sudo dnf install kexec-tools && sudo systemctl enable --now kdump\n'
+    printf '    并确认 /proc/cmdline 里有 crashkernel= 参数（没有就改 grub 后重启）\n'
+  else
+    printf '    装 kexec-tools/kdump-tools，并在内核命令行加 crashkernel= 参数后重启\n'
+  fi
+fi
+
+if [ "$FORENSIC_MISSING" -eq 0 ]; then
+  ok "两项都就绪：重启前的日志和内核崩溃转储都留得住"
+else
+  printf '  （缺 %d 项，不影响使用；补齐只影响出事之后能查到多少）\n' "$FORENSIC_MISSING"
+fi
+
+
 # ---------------------------------------------------------- 2. 目录与配置
 step "准备安装目录 $DIR"
 if [ -e "$DIR" ] && [ -n "$(ls -A "$DIR" 2>/dev/null || true)" ]; then

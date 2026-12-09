@@ -80,13 +80,15 @@ two 层，判断的内容不同：
 | 网络中断 5 分钟 | `iptables` 挡住 Agent 出站，5 分钟后放开 | 断网期间采样 42–61 仍在本机 spool，恢复后一次补齐；`gap_ranges` 为空，`silent_for` 5.1 秒 |
 | 分层告警 | 停掉 Agent，每 15 秒轮询一次库 | 98 秒落 `tier=reminder`（审计 `asset.offline_reminder`），308 秒落 `tier=event`（`asset.offline_detected`）；恢复后记录清空 |
 | 进程被杀 | `kill -9` 测试 Agent，1 分钟后手工拉起 | 本机新增 `agent_killed` 事件（带上次会话、最后样本、dmesg 尾）；服务端 `asset_crash_events` 落一条，从上报到入库 18 毫秒 |
+| 正常重启 | `reboot` | **不报**。Agent 收到 SIGTERM 写了 clean 标记，重启后不该刷出一条「宕机」 |
+| 断电（硬复位） | `echo b > /proc/sysrq-trigger`（不 sync、不发信号），开机后拉起 Agent | spool 文件在断电后完好（样本 28 → 37，序号连续）；本机记录 `host_restarted`，`boot_id_changed=true`、`previous_uptime_s=246`、dmesg 尾部 4.1 KB；服务端 `asset_crash_events` 落一条，控制台时间线最左出现黄色「整机重启」标记 |
 
 崩溃时间是**检测时刻**，不是死亡时刻：真实死亡发生在最后一条采样与本次启动之间，
 所以事件里同时给 `last_sample_at`，界面上的时间线也按采样序号排。
 
 ## 已知未做
 
-- 真实断电重启只在单元测试里用伪造的 `boot_id` 验证过，还没有在一次性机器上做过
-  真断电实验。`agent_killed` 这一支已在 209 上真跑通。
+- 没有在真机上做过**内存打满**（`stress-ng`）抓最后心跳的实验；OOM 那条路径目前只有单元测试
+  覆盖。
 - 压力实验（`stress-ng` 打满内存/CPU 抓最后心跳）未做：209 上有官网在跑，不适合
   做可牺牲机器。

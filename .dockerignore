@@ -20,3 +20,9 @@ connector
 *.log
 dist
 build
+# Frontend dev tree: the image only ships the built bundle in ai_ops/console_web.
+console/node_modules
+console/.output
+console/.tanstack
+console/.wrangler
+console/.lovable

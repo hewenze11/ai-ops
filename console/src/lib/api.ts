@@ -25,6 +25,10 @@ export class ApiError extends Error {
   }
 }
 
+// sessionStorage, not localStorage: the token survives a refresh but disappears
+// when the tab closes, so it does not sit on disk indefinitely. The key is the
+// same one earlier builds used for localStorage, which lets readStored() migrate
+// a token left behind by an older version and then remove it from disk.
 const TOKEN_KEY = "ai-ops.admin-token";
 
 let token = "";
@@ -33,7 +37,15 @@ const tokenListeners = new Set<(value: string) => void>();
 function readStored(): string {
   if (typeof window === "undefined") return "";
   try {
-    return window.localStorage.getItem(TOKEN_KEY) ?? "";
+    const current = window.sessionStorage.getItem(TOKEN_KEY);
+    if (current) return current;
+    // One-time migration from the old localStorage holder. Leaving it in place
+    // would keep the token readable by any script on this origin forever.
+    const legacy = window.localStorage.getItem(TOKEN_KEY);
+    if (!legacy) return "";
+    window.sessionStorage.setItem(TOKEN_KEY, legacy);
+    window.localStorage.removeItem(TOKEN_KEY);
+    return legacy;
   } catch {
     return "";
   }
@@ -48,8 +60,11 @@ export function setToken(value: string) {
   token = value.trim();
   if (typeof window !== "undefined") {
     try {
-      if (token) window.localStorage.setItem(TOKEN_KEY, token);
-      else window.localStorage.removeItem(TOKEN_KEY);
+      if (token) window.sessionStorage.setItem(TOKEN_KEY, token);
+      else window.sessionStorage.removeItem(TOKEN_KEY);
+      // A token saved by this build must not stay behind in localStorage, even
+      // if the migration above never ran (fresh profile, storage cleared).
+      window.localStorage.removeItem(TOKEN_KEY);
     } catch {
       // Storage can be unavailable in private modes; the in-memory copy still works.
     }

@@ -37,7 +37,7 @@ $env:NODE_ENV='test'; npx vitest run     # Windows 上必须切 NODE_ENV，否�
 ## 约定
 
 - **不引入 `dangerouslySetInnerHTML`**：命令输出、告警 payload、文档正文都是不可信
-  输入。管理员 token 存在 `localStorage`，安全性依赖这一条。
+  输入。管理员 token 存在 `sessionStorage`（关标签页即失效），安全性仍依赖这一条。
 - 数据一律经 `/api/...` 同源请求，不写死主机名；单独部署时用
   `VITE_AI_OPS_API_BASE` 指向服务。
 - 图表是手写 SVG，没有引入图表库。时间线按 agent 序号排，不按时间戳。

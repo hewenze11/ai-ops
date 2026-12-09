@@ -18,13 +18,14 @@
 
 ## 凭据处理（重要）
 
-- **现状（React 控制台）**：管理员 token 存在 `localStorage` 的
-  `ai-ops.admin-token`，因此刷新、重开标签页都不用重新粘贴。代价是任何能在这个
-  源上执行脚本的东西都能读到它——这依赖「前端不引入不可信 HTML」这一条成立，
-  而它由 React 的默认转义 + 不使用 `dangerouslySetInnerHTML` 保证。
-- 历史：原生 JS 那一版**只存在当前标签页内存**里，刷新即失效、别的标签页读不到。
-  换成 SPA 时为了让刷新可用改成了 `localStorage`，这是一次有意识的取舍；若要收回，
-  改成 `sessionStorage` 即可（刷新保留、关标签页清除），一行改动。
+- **现状（React 控制台）**：管理员 token 存在 `sessionStorage` 的
+  `ai-ops.admin-token`——刷新不用重贴，关掉标签页即消失，不会在磁盘上长期留存。
+- 迁移：早期构建把同一个键写在 `localStorage` 里。当前版本读取时若发现旧值，
+  会把它搬到 `sessionStorage` 并从 `localStorage` 删除；`setToken` 也总会清理
+  `localStorage` 的同名键，所以升级后不会留下能长期读取的副本。
+- 仍然成立的残余风险：同源脚本（XSS）在标签页存续期间可以读到 token。这依赖
+  「前端不引入不可信 HTML」——由 React 默认转义 + 不使用
+  `dangerouslySetInnerHTML` 保证。不要把它当作「token 不可窃取」的证明。
 - 页面通过 `Authorization: Bearer` 头调用既有管理员接口；**静态资源本身不需要
   凭据**，所以 `GET /` 公开可见，但**没有任何数据接口可以在无凭据时返回内容**。
 

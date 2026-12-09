@@ -37,9 +37,12 @@ from .models import Identifier as ID
 
 # Online TTL mirrors execution.py: a presence older than this is "silent".
 ONLINE_TTL = 30
-# A host must be silent this many consecutive checks before we emit one event,
-# so a brief blip does not page anyone. Mirrors Alertmanager's `for`.
-OFFLINE_DEBOUNCE_SECONDS = 90
+# Two alerts, two decisions. At one debounce window the push only says "may have
+# blipped -- look when you can"; a reboot or a short network glitch normally
+# ends here and nobody is paged for it. The confirmed outage is a separate,
+# later push, so its wording is not diluted by transient noise.
+OFFLINE_REMIND_SECONDS = 90
+OFFLINE_EVENT_SECONDS = 300
 # We only emit at most one offline event per asset per this window.
 OFFLINE_REEMIT_SECONDS = 1800
 
@@ -50,7 +53,8 @@ CREATE TABLE IF NOT EXISTS asset_lifecycle(
 CREATE TABLE IF NOT EXISTS asset_offline_events(
  seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
  asset_id TEXT NOT NULL, silent_for REAL NOT NULL, last_seen REAL,
- emitted_at REAL NOT NULL, delivered INTEGER NOT NULL DEFAULT 0);
+ emitted_at REAL NOT NULL, delivered INTEGER NOT NULL DEFAULT 0,
+ tier TEXT NOT NULL DEFAULT 'event');
 CREATE TABLE IF NOT EXISTS asset_crash_events(
  seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, asset_id TEXT NOT NULL,
  kind TEXT NOT NULL, crashed_at REAL NOT NULL, received_at REAL NOT NULL,
@@ -64,6 +68,11 @@ def migrate(db):
     if 'retired_at' not in columns:
         # Retired assets are hidden from the default inventory but kept intact.
         db.execute('ALTER TABLE assets ADD COLUMN retired_at REAL')
+    event_columns = {r[1] for r in db.execute('PRAGMA table_info(asset_offline_events)')}
+    if event_columns and 'tier' not in event_columns:
+        # Older rows were all confirmed outages; keep that meaning.
+        db.execute("ALTER TABLE asset_offline_events ADD COLUMN tier TEXT NOT NULL DEFAULT 'event'")
+    db.execute('CREATE INDEX IF NOT EXISTS asset_offline_tier ON asset_offline_events(asset_id,tier,emitted_at)')
 
 
 class RetireIn(BaseModel):
@@ -326,8 +335,10 @@ def install_asset_lifecycle(app, transaction, audit, admin):
                 if row['retired_at'] is not None:
                     continue
                 if now - row['last_seen'] > ONLINE_TTL:
+                    silent_for = now - row['last_seen']
                     out.append({'asset_id': row['asset_id'], 'name': row['name'],
-                                'silent_for': round(now - row['last_seen'], 1),
+                                'silent_for': round(silent_for, 1),
+                                'stage': 'event' if silent_for >= OFFLINE_EVENT_SECONDS else 'reminder',
                                 'last_seen': row['last_seen']})
             return out
 
@@ -340,8 +351,16 @@ def note_seen(transaction, asset_id, now=None):
         db.execute('DELETE FROM asset_offline_events WHERE asset_id=?', (asset_id,))
 
 def detect_offline(transaction, audit, now=None):
-    """Detect assets that have been silent past the debounce window and emit one
-    durable event per asset per re-emit window. Returns events created.
+    """Detect assets that have been silent past a tier and emit at most one event
+    per tier per silence episode. Returns events created.
+
+    Two tiers, because they answer different questions. The reminder answers
+    "is this worth looking at?" and fires after one debounce window; a reboot or
+    a brief network glitch normally ends there. The confirmed outage answers
+    "it is still down, act on it" and fires later, once. A host that goes silent
+    long enough to skip straight to the event tier gets the event only -- there
+    is no point reminding someone about a glitch we can already confirm is not
+    one.
 
     Detection is the platform's job; delivery rides the outbound webhook. We do
     not attempt the host ourselves and we never reassign its work.
@@ -360,21 +379,33 @@ def detect_offline(transaction, audit, now=None):
                 # Alive again: forget old events so it can re-emit next time.
                 db.execute('DELETE FROM asset_offline_events WHERE asset_id=?', (row['asset_id'],))
                 continue
-            if silent_for < OFFLINE_DEBOUNCE_SECONDS:
-                continue
-            recent = db.execute(
-                'SELECT emitted_at FROM asset_offline_events WHERE asset_id=? ORDER BY seq DESC LIMIT 1',
-                (row['asset_id'],)).fetchone()
-            if recent is not None and now - recent['emitted_at'] < OFFLINE_REEMIT_SECONDS:
+            if silent_for >= OFFLINE_EVENT_SECONDS:
+                recent = db.execute(
+                    "SELECT emitted_at FROM asset_offline_events WHERE asset_id=? AND tier='event' "
+                    "ORDER BY seq DESC LIMIT 1", (row['asset_id'],)).fetchone()
+                if recent is not None and now - recent['emitted_at'] < OFFLINE_REEMIT_SECONDS:
+                    continue
+                tier = 'event'
+            elif silent_for >= OFFLINE_REMIND_SECONDS:
+                recent = db.execute(
+                    "SELECT emitted_at FROM asset_offline_events WHERE asset_id=? AND tier='reminder' "
+                    "ORDER BY seq DESC LIMIT 1", (row['asset_id'],)).fetchone()
+                if recent is not None:
+                    # One reminder per episode: the second message about a blip
+                    # would either be noise or be the event itself.
+                    continue
+                tier = 'reminder'
+            else:
                 continue
             event_id = str(uuid.uuid4())
-            db.execute('INSERT INTO asset_offline_events(id,asset_id,silent_for,last_seen,emitted_at,delivered) '
-                       'VALUES(?,?,?,?,?,0)',
-                       (event_id, row['asset_id'], silent_for, row['last_seen'], now))
-            audit(db, 'asset.offline_detected', row['asset_id'], 'service',
-                  {'silent_for': round(silent_for, 1), 'event_id': event_id})
+            db.execute('INSERT INTO asset_offline_events(id,asset_id,silent_for,last_seen,emitted_at,delivered,tier) '
+                       'VALUES(?,?,?,?,?,0,?)',
+                       (event_id, row['asset_id'], silent_for, row['last_seen'], now, tier))
+            audit(db, 'asset.offline_reminder' if tier == 'reminder' else 'asset.offline_detected',
+                  row['asset_id'], 'service',
+                  {'silent_for': round(silent_for, 1), 'event_id': event_id, 'tier': tier})
             created.append({'id': event_id, 'asset_id': row['asset_id'], 'name': row['name'],
-                            'silent_for': silent_for})
+                            'silent_for': silent_for, 'tier': tier})
     for event in created:
         _fanout_offline(transaction, audit, event, now)
     return created
@@ -386,29 +417,42 @@ def _fanout_offline(transaction, audit, event, now):
     Offline notification is NOT a second monitoring system: it reuses the same
     single URL the alert result fan-out uses. If nothing is configured it is a
     no-op (the event stays durable and visible in the console). Dedupe key is
-    per-event, so a re-emitted offline alert is a distinct push.
+    per-event and per-tier, so a re-emitted outage is a distinct push and a
+    reminder never suppresses the event that follows it.
     """
     from .alert_notify import enqueue_notification
+    reminder = event.get('tier') == 'reminder'
     with transaction() as db:
         cfg = db.execute('SELECT * FROM alert_notify_config WHERE id=1 AND enabled=1').fetchone()
         if cfg is None:
             return
-        title = '[资产失联] ' + (event['name'] or event['asset_id'])
-        body = '\n'.join([
-            '资产:%s 已失联。' % event['asset_id'],
-            '静默时长:约 %d 秒(超过在线阈值 %d 秒)。' % (int(event['silent_for']), ONLINE_TTL),
-            '',
-            '说明:平台只负责"检测到失联";是否通知、通知给谁由该 Webhook 决定。',
-            '平台不会自动重派该主机上的任务,也不会去探测它。',
-        ])
+        if reminder:
+            title = '[资产提醒] ' + (event['name'] or event['asset_id'])
+            body = '\n'.join([
+                '资产:%s 心跳中断约 %d 秒。' % (event['asset_id'], int(event['silent_for'])),
+                '可能只是重启或网络抖动，建议看一眼；若持续失联，平台会在约 %d 分钟时升级为失联事件。'
+                % (OFFLINE_EVENT_SECONDS // 60),
+                '',
+                '说明:控制台可看这台机器失联前的最后时刻指标（黑匣子）。',
+                '平台不会自动重派该主机上的任务,也不会去探测它。',
+            ])
+        else:
+            title = '[资产失联] ' + (event['name'] or event['asset_id'])
+            body = '\n'.join([
+                '资产:%s 已失联。' % event['asset_id'],
+                '静默时长:约 %d 秒(超过在线阈值 %d 秒)。' % (int(event['silent_for']), ONLINE_TTL),
+                '',
+                '说明:平台只负责"检测到失联";是否通知、通知给谁由该 Webhook 决定。',
+                '平台不会自动重派该主机上的任务,也不会去探测它。',
+            ])
         notify_id = enqueue_notification(
-            db, turn_id=None, dedupe_key='offline:' + event['id'],
+            db, turn_id=None, dedupe_key='offline:%s:%s' % (event.get('tier', 'event'), event['id']),
             url=cfg['url'], channel=cfg['channel'], title=title, body=body,
             alarm_state='firing')
         if notify_id is not None:
             db.execute('UPDATE asset_offline_events SET delivered=1 WHERE id=?', (event['id'],))
             audit(db, 'asset.offline_queued', event['asset_id'], 'service',
-                  {'event_id': event['id'], 'channel': cfg['channel']})
+                  {'event_id': event['id'], 'channel': cfg['channel'], 'tier': event.get('tier', 'event')})
 
 
 CRASH_TEXT = {

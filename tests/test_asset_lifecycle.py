@@ -114,7 +114,7 @@ def test_offline_detection_emits_event(env):
     # Register a presence for asset "a" that is long past the TTL and debounce.
     with sqlite3.connect(path) as db:
         db.execute("INSERT INTO agent_presence(asset_id,instance_id,agent_version,protocol_version,last_seen,busy,busy_by,busy_task) "
-                   "VALUES('a','i','1','1.1',?,0,NULL,NULL)", (now - 200,))
+                   "VALUES('a','i','1','1.1',?,0,NULL,NULL)", (now - 400,))
     created = al.detect_offline(_tx(path), _audit)
     assert len(created) == 1 and created[0]["asset_id"] == "a"
     events = c.get("/api/v1/assets/offline", headers=h).json()
@@ -126,7 +126,7 @@ def test_offline_debounce_prevents_spam(env):
     now = time.time()
     with sqlite3.connect(path) as db:
         db.execute("INSERT INTO agent_presence(asset_id,instance_id,agent_version,protocol_version,last_seen,busy,busy_by,busy_task) "
-                   "VALUES('a','i','1','1.1',?,0,NULL,NULL)", (now - 200,))
+                   "VALUES('a','i','1','1.1',?,0,NULL,NULL)", (now - 400,))
     first = al.detect_offline(_tx(path), _audit)
     second = al.detect_offline(_tx(path), _audit)
     assert len(first) == 1 and len(second) == 0, "a silent host must not re-alert every tick"
@@ -135,11 +135,78 @@ def test_offline_debounce_prevents_spam(env):
 def test_offline_short_gap_does_not_emit(env):
     _, _, _, path = env
     now = time.time()
-    # Silent 45s: past the 30s TTL but inside the 90s debounce -> no event yet.
+    # Silent 45s: past the 30s TTL but before the 90s reminder -> nothing yet.
     with sqlite3.connect(path) as db:
         db.execute("INSERT INTO agent_presence(asset_id,instance_id,agent_version,protocol_version,last_seen,busy,busy_by,busy_task) "
                    "VALUES('a','i','1','1.1',?,0,NULL,NULL)", (now - 45,))
     assert al.detect_offline(_tx(path), _audit) == []
+
+
+def _silent(path, seconds):
+    """Make asset "a" look like it last reported `seconds` ago."""
+    with sqlite3.connect(path) as db:
+        db.execute("DELETE FROM agent_presence WHERE asset_id='a'")
+        db.execute("INSERT INTO agent_presence(asset_id,instance_id,agent_version,protocol_version,last_seen,busy,busy_by,busy_task) "
+                   "VALUES('a','i','1','1.1',?,0,NULL,NULL)", (time.time() - seconds,))
+
+
+def test_reminder_comes_before_the_outage(env):
+    c, h, _, path = env
+    _silent(path, 200)  # past the 90s reminder, short of the 300s outage tier
+    created = al.detect_offline(_tx(path), _audit)
+    assert [e["tier"] for e in created] == ["reminder"]
+    events = c.get("/api/v1/assets/a/lifecycle", headers=h).json()["offline_events"]
+    assert [e["tier"] for e in events] == ["reminder"]
+    # Same silence, next tick: one reminder per episode.
+    assert al.detect_offline(_tx(path), _audit) == []
+
+
+def test_reminder_then_outage_escalates_once(env):
+    c, h, _, path = env
+    _silent(path, 200)
+    assert [e["tier"] for e in al.detect_offline(_tx(path), _audit)] == ["reminder"]
+    _silent(path, 400)
+    assert [e["tier"] for e in al.detect_offline(_tx(path), _audit)] == ["event"]
+    # The outage does not repeat inside the re-emit window.
+    assert al.detect_offline(_tx(path), _audit) == []
+    tiers = [e["tier"] for e in c.get("/api/v1/assets/a/lifecycle", headers=h).json()["offline_events"]]
+    assert tiers == ["event", "reminder"], "newest first"
+
+
+def test_long_silence_reports_the_outage_without_a_reminder(env):
+    _, _, _, path = env
+    _silent(path, 600)
+    created = al.detect_offline(_tx(path), _audit)
+    assert [e["tier"] for e in created] == ["event"], "no reminder once the outage is already confirmed"
+
+
+def test_reminder_and_outage_carry_different_wording(env):
+    c, h, _, path = env
+    c.put("/api/v1/alert-notify/config", headers=h,
+          json={"url": "https://hooks.slack.com/services/T/B/X", "channel": "auto", "enabled": True})
+    _silent(path, 200)
+    al.detect_offline(_tx(path), _audit)
+    _silent(path, 400)
+    al.detect_offline(_tx(path), _audit)
+    with sqlite3.connect(path) as db:
+        db.row_factory = sqlite3.Row
+        rows = [dict(r) for r in db.execute("SELECT * FROM alert_notifications ORDER BY rowid")]
+    assert len(rows) == 2
+    assert "提醒" in rows[0]["title"] and "失联" in rows[1]["title"]
+    assert rows[0]["dedupe_key"].startswith("offline:reminder:")
+    assert rows[1]["dedupe_key"].startswith("offline:event:")
+
+
+def test_recovery_clears_the_episode(env):
+    c, h, _, path = env
+    _silent(path, 200)
+    assert len(al.detect_offline(_tx(path), _audit)) == 1
+    al.note_seen(_tx(path), "a")
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT COUNT(*) FROM asset_offline_events").fetchone()[0] == 0
+    _silent(path, 200)
+    assert [e["tier"] for e in al.detect_offline(_tx(path), _audit)] == ["reminder"], \
+        "a new episode may remind again"
 
 
 def test_recovered_host_resets_debounce(env):
@@ -147,15 +214,15 @@ def test_recovered_host_resets_debounce(env):
     now = time.time()
     with sqlite3.connect(path) as db:
         db.execute("INSERT INTO agent_presence(asset_id,instance_id,agent_version,protocol_version,last_seen,busy,busy_by,busy_task) "
-                   "VALUES('a','i','1','1.1',?,0,NULL,NULL)", (now - 200,))
+                   "VALUES('a','i','1','1.1',?,0,NULL,NULL)", (now - 400,))
     al.detect_offline(_tx(path), _audit)
     # Host comes back: presence now fresh.
     with sqlite3.connect(path) as db:
         db.execute("UPDATE agent_presence SET last_seen=? WHERE asset_id='a'", (time.time(),))
     assert al.detect_offline(_tx(path), _audit) == []  # no new event while healthy
-    # It re-emits only after going silent again past the debounce.
+    # It re-emits only after going silent again past the event tier.
     with sqlite3.connect(path) as db:
-        db.execute("UPDATE agent_presence SET last_seen=? WHERE asset_id='a'", (time.time() - 200,))
+        db.execute("UPDATE agent_presence SET last_seen=? WHERE asset_id='a'", (time.time() - 400,))
     assert len(al.detect_offline(_tx(path), _audit)) == 1
 
 
@@ -167,7 +234,7 @@ def test_offline_event_fans_out_to_webhook(env):
     now = time.time()
     with sqlite3.connect(path) as db:
         db.execute("INSERT INTO agent_presence(asset_id,instance_id,agent_version,protocol_version,last_seen,busy,busy_by,busy_task) "
-                   "VALUES('a','i','1','1.1',?,0,NULL,NULL)", (now - 200,))
+                   "VALUES('a','i','1','1.1',?,0,NULL,NULL)", (now - 400,))
     al.detect_offline(_tx(path), _audit)
     with sqlite3.connect(path) as db:
         db.row_factory = sqlite3.Row
@@ -181,7 +248,7 @@ def test_offline_no_config_is_noop(env):
     now = time.time()
     with sqlite3.connect(path) as db:
         db.execute("INSERT INTO agent_presence(asset_id,instance_id,agent_version,protocol_version,last_seen,busy,busy_by,busy_task) "
-                   "VALUES('a','i','1','1.1',?,0,NULL,NULL)", (now - 200,))
+                   "VALUES('a','i','1','1.1',?,0,NULL,NULL)", (now - 400,))
     assert len(al.detect_offline(_tx(path), _audit)) == 1
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT COUNT(*) FROM alert_notifications").fetchone()[0] == 0
@@ -193,7 +260,7 @@ def test_retired_asset_not_reported_offline(env):
     now = time.time()
     with sqlite3.connect(path) as db:
         db.execute("INSERT INTO agent_presence(asset_id,instance_id,agent_version,protocol_version,last_seen,busy,busy_by,busy_task) "
-                   "VALUES('a','i','1','1.1',?,0,NULL,NULL)", (now - 200,))
+                   "VALUES('a','i','1','1.1',?,0,NULL,NULL)", (now - 400,))
     assert al.detect_offline(_tx(path), _audit) == []
     assert c.get("/api/v1/assets/offline", headers=h).json() == []
 

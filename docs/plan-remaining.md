@@ -37,11 +37,17 @@
 目标：改、预览、回滚都走同一条链，不留「只有一部分动作受管」的空子。
 
 - **T1 `file.restore`**：按备份（`backup_id` + `sha256`）回滚到原内容，走同一预览闸门——
-  回滚本身也要先看 diff，因为「恢复」同样是在改线上文件。
+  回滚本身也要先看 diff，因为「恢复」同样是在改线上文件。✅ 已完成（`5647bbd` / `ee5697d`）
 - **T2 `file.write`（目标已存在）/ `file.append` 接入预览闸门**：目前只有 `file.patch` 会被预览。
+  ✅ 已完成（`1998ac0` / `005ff0c`）
 - **T3 SSH 资产新建文件**：SFTP create + 显式 mode/owner，仍保留「属性还原失败即放弃」。
+  ✅ 已完成（同上两笔）
 - **T4 以 `run_as` 身份写文件**：Agent 侧子进程降权、SSH 侧 `sudo -n -u <run_as>` 装临时文件再 rename。
   完成后「AI 改文件」与「AI 执行命令」的身份语义才一致。
+  ◐ Agent 侧已完成（只有 rename 在以该账号运行的子进程中执行，属主/目录权限真实生效）；
+  SSH 侧先做到「不假装」——`run_as != ssh_user` 时含文件步骤的变更集整单拒绝
+  （`WRITE_IDENTITY_UNAVAILABLE`），不再以 root 写完却报 `run_as`。
+  剩下：SSH 的临时文件 + `sudo -n -u <run_as> mv` 落位（依赖目标机的 NOPASSWD 规则）。
 
 验收：8 个场景回归（新建/修改/追加/删除/回滚/权限不符/目标为符号链接/非 UTF-8）
 + 真机 root 与非 root 账号各一次；全量测试不得低于 787 passed。

@@ -298,3 +298,57 @@ Agent（`projects/ai-ops-agent`）：
 
 还没做：前端 diff 卡片（第 3 期，交 Opus）；`file.write` 对已存在文件走同一闸门；
 回滚 `file.restore`。
+
+
+## 14. 阶段 2 实施记录（2026-12-09，续）
+
+### 14.1 `file.restore`：把改动退回去
+
+新动作 `file.restore`（program `__builtin_restore__`），params
+`{path, base_sha256, backup_id, backup_sha256}`，`auto_approvable: false`，进入
+`NEVER_AUTO` 与 `PREVIEW_ACTIONS`。四层防护：
+
+1. `backup_id` 必须匹配平台自己的命名（`时间-内容哈希前12位-原文件名`），
+   `../`、绝对路径、手放进来的文件一律 `RESTORE_BACKUP_ID_INVALID`；
+2. 当前文件必须等于 `base_sha256`、备份字节必须等于 `backup_sha256`，
+   否则 `RESTORE_BACKUP_MISMATCH`；
+3. 先预览真实 diff，再批准；
+4. 写回前把当前内容再备份一份（回执里带 `previous <备份名>`），回滚本身可回滚。
+
+### 14.2 `file.write` / `file.append` 进同一道闸门
+
+- `file.write` 的 `base_sha256` 可选：`null` 表示“新建”，主机端要求文件不存在
+  （否则 `CREATE_TARGET_EXISTS`）；有 base 时必须与磁盘现状一致，写前备份。
+- `file.append` 的 `base_sha256` 必填：不绑定的追加会把别人在这期间写的行一起覆盖掉。
+- `actions.expand()` 支持可选参数（spec 的 `optional` 集合），`params` 里显式保留
+  `base_sha256: null`，`previews.absorb()` 以两侧同时为 `None` 对齐。
+- SSH 侧新增 SFTP 新建文件（`__builtin_write__` 以前在这里必然
+  `BUILTIN_NOT_SUPPORTED_OVER_SSH`）。
+
+### 14.3 以 `run_as` 身份写文件
+
+**Agent 侧（已实现）**：写入仍然是本进程准备（读现状、算 diff、写临时文件、备份），
+**只有 rename 这一步在 `run_as` 的子进程里执行**——rename 才是“让新内容可见”的动作，
+也正好决定了两件事：那个账号对目录有没有写权限、以及文件最后归谁。
+
+- 目标文件已存在、且属主不是 `run_as` → `WRITE_IDENTITY_OWNER_MISMATCH`（预览阶段就拒绝，
+  不会让人批准一个注定失败的改动）。否则一个无权限的账号可以借 root 之手接管 root 的文件。
+- 临时文件在 rename 前 `chown` 给 `run_as`，产物属主就是它；目录不可写时子进程失败 →
+  `WRITE_IDENTITY_UNAVAILABLE`，临时文件清理掉，目标文件不动。
+- Agent 进程不是 root 而 `run_as` 又不是它自己 → `USER_SWITCH_UNAVAILABLE`，拒绝执行，
+  而不是“以 daemon 的身份跑了、回执写着别人”。
+
+**SSH 侧（未实现，改为明确拒绝）**：SFTP 没有办法切换用户，写入必然发生在登录账号
+（通常是 root）身上。以前这会静默发生——卡片、回执、审计都写 `run_as`，实际是 root 写的。
+现在 `run_as != ssh_user` 且变更集里含文件步骤时，预览和执行都直接
+`WRITE_IDENTITY_UNAVAILABLE`，不做任何一步（含前面的 service 步骤）。
+真正支持需要“上传临时文件 → `sudo -n -u <run_as> mv` 落位”，要求目标上有对应的
+NOPASSWD 规则；单独作为下一步做。
+
+验证：
+
+- 后端全量 `808 passed`；Agent 全量 `160 passed, 36 skipped`。
+- 真机（8.140.32.209，root 的 Agent 进程 + 真实非 root 账号 `m2check`）15/15：
+  预览出 diff、写入成功且属主/权限是那个账号、字节等于批准的、无临时文件残留、
+  留了备份；root 拥有的文件被拒（预览与执行都拒）且原文件字节与属主不变；
+  不可写目录被拒且什么都没创建；自身身份不触发任何额外检查。

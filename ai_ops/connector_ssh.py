@@ -475,6 +475,9 @@ class ConnectorExecutor:
             return base
         info = self._connection(payload.get('asset_id'))
         run_as = payload.get('run_as')
+        stopped = self._identity_refusal(resolved, payload)
+        if stopped is not None:
+            return stopped
         if payload.get('preview'):
             return self._run_change_preview(info, resolved, payload)
         out, err, codes = [], [], []
@@ -488,7 +491,7 @@ class ConnectorExecutor:
                 # File content never travels as a command line: the patch is
                 # applied over SFTP, where there is no quoting layer to get
                 # wrong. See filepatch.py for the rules it re-checks.
-                result = self._run_builtin(info, step)
+                result = self._run_builtin(info, step, run_as)
             else:
                 remote = connector_kinds.remote_command(program, argv, run_as=run_as)
                 result = self._execute(info, run_as, None, step.get('timeout_seconds', 120),
@@ -578,13 +581,36 @@ class ConnectorExecutor:
                 except Exception:
                     pass
 
-    def _run_builtin(self, info, step):
+    def _identity_refusal(self, resolved, payload):
+        """Refuse a file step whose run_as is not the SSH login account.
+
+        SFTP has no way to switch user: the bytes would be written by the login
+        account (usually root) while the receipt, the approval card and the
+        audit all name ``run_as``. Writing as the wrong account and reporting
+        it as the right one is worse than not writing at all, so a change set
+        that contains such a step is stopped before any of it runs.
+        """
+        run_as = payload.get('run_as')
+        info = self._connection(payload.get('asset_id')) or {}
+        login = info.get('ssh_user')
+        if not run_as or not login or run_as == login:
+            return None
+        for index, (step, program, argv) in enumerate(resolved, 1):
+            if str(program).startswith('__builtin_'):
+                return {'claim_id': None, 'exit_code': None, 'stdout': '', 'stderr': '',
+                        'error_code': 'WRITE_IDENTITY_UNAVAILABLE',
+                        'output_truncated': False, 'status': 'failed', 'previews': [],
+                        'change_report': [{'step': index, 'action': step.get('action'),
+                                           'status': 'failed', 'exit_code': None,
+                                           'output': 'WRITE_IDENTITY_UNAVAILABLE'}]}
+        return None
+
+    def _run_builtin(self, info, step, run_as=None):
         """Run a builtin file action over SFTP.
 
-        Only ``file.patch`` exists here. ``file.write``/``file.append`` would
-        mean sending a whole body to a remote host, which is exactly the shape
-        this path is moving away from — so they fail with a named error instead
-        of an obscure "program is not absolute".
+        The write lands as the SSH login account, so a step whose ``run_as``
+        names somebody else is refused (see ``_identity_refusal``) rather than
+        written by root and reported as that account.
         """
         from . import filepatch
         result = {'claim_id': None, 'exit_code': None, 'stdout': '', 'stderr': '',

@@ -234,7 +234,7 @@ def test_builtin_patch_never_becomes_a_remote_command_line(monkeypatch):
     executor._connection = lambda asset_id: {'host': '127.0.0.1'}
     called = {}
 
-    def fake_builtin(info, step_):
+    def fake_builtin(info, step_, run_as=None):
         called['action'] = step_['action']
         return {'status': 'succeeded', 'exit_code': 0, 'stdout': 'patched', 'stderr': '',
                 'error_code': None, 'output_truncated': False}
@@ -328,3 +328,59 @@ def test_a_preview_that_cannot_be_computed_is_a_failure_not_a_no_op(monkeypatch)
     assert result['status'] == 'failed'
     assert result['error_code'] == 'PATCH_BASE_MISMATCH'
     assert result['previews'] == []
+
+
+def test_a_file_step_for_another_account_is_refused_over_sftp(monkeypatch):
+    """SFTP writes as the login account, so run_as must be that account.
+
+    Silently writing as root and reporting the run_as account would make the
+    approval card, the receipt and the audit all describe a user that never
+    touched the file. Both preview and apply must refuse the same way.
+    """
+    from ai_ops import actions, connector_ssh
+    step = actions.expand('file.write', {'path': '/etc/nginx/app.conf', 'content': 'x\n',
+                                         'base_sha256': None})
+    executor = connector_ssh.ConnectorExecutor.__new__(connector_ssh.ConnectorExecutor)
+    executor._connection = lambda asset_id: {'ssh_user': 'root', 'host': '127.0.0.1'}
+    monkeypatch.setattr(connector_ssh, '_connect',
+                        lambda info: pytest.fail('a refused change must not connect'))
+    monkeypatch.setattr(executor, '_execute',
+                        lambda *a, **k: pytest.fail('a refused change must not execute'))
+
+    for preview in (True, False):
+        payload = {'asset_id': 'ssh-host', 'run_as': 'nginx', 'steps': [step],
+                   'preview': preview,
+                   'approval': {'payload_sha256': actions.payload_hash(
+                       [step], 'ssh-host', 'nginx')}}
+        result = executor._run_change(payload, None)
+        assert result['status'] == 'failed'
+        assert result['error_code'] == 'WRITE_IDENTITY_UNAVAILABLE'
+        assert result['change_report'][0]['action'] == 'file.write'
+
+
+def test_a_file_step_for_the_login_account_is_not_refused(monkeypatch):
+    """The guard must not block the ordinary case: run_as == ssh_user."""
+    import hashlib
+    from ai_ops import actions, connector_ssh
+    from test_filepatch import FakeSFTP
+
+    body = b'worker_processes 1;\n'
+    step = actions.expand('file.patch', {
+        'path': '/etc/nginx/app.conf', 'base_sha256': hashlib.sha256(body).hexdigest(),
+        'edits': [{'old_text': 'worker_processes 1;', 'new_text': 'worker_processes 4;'}]})
+    payload = {'asset_id': 'ssh-host', 'run_as': 'root', 'steps': [step], 'preview': True,
+               'approval': {'payload_sha256': actions.payload_hash([step], 'ssh-host', 'root')}}
+
+    class FakeClient:
+        def open_sftp(self):
+            return FakeSFTP({'/etc/nginx/app.conf': body})
+
+        def close(self):
+            pass
+
+    executor = connector_ssh.ConnectorExecutor.__new__(connector_ssh.ConnectorExecutor)
+    executor._connection = lambda asset_id: {'ssh_user': 'root', 'host': '127.0.0.1'}
+    monkeypatch.setattr(connector_ssh, '_connect', lambda info: FakeClient())
+    result = executor._run_change(payload, None)
+    assert result['status'] == 'succeeded'
+    assert result['previews'][0]['step_index'] == 1

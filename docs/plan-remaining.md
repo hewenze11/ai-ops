@@ -88,9 +88,22 @@
 - **T1 install.sh 加固**：systemd drop-in `OOMScoreAdjust=-900`、`CPUWeight=200`、
   `IOWeight=200`、`memory.min=64M`；提供 `--no-hardening` 关闭。
   用竞争规则保护，不划死 5% 配额。
+  *完成（2026-12-09）*：容器部署没有 systemd 单元，所以落在 cgroup 参数上——
+  `oom_score_adj=-900`、`mem_reservation=64m`（cgroup v2 的 memory.low，Docker 不暴露 memory.min）、
+  `cpu_shares=2432`（实测 cgroup v2 落到 weight 199；1024 才是 100）、`blkio weight=30`（io.weight 203）。
+  写成 `compose.override.yaml`，后续 `docker compose up -d` 自动带上，不用记 `-f`。
+  Host 安装（`ai_ops_agent/service.py` 生成的 systemd 单元）里是真正的四个 systemd 指令。
+  两个 install.sh 都有 `--no-hardening`；参数不被支持时先用 `compose config -q` 验证再回退，不让安装直接失败。
 - **T2 Agent 黑匣子**：轻量心跳（load1/mem%/最近采集）、内存环形缓冲 + 落盘 spool（配额丢最旧）、
   按序号补传、启动时检测非正常关机并生成宕机事件。
+  *完成（2026-12-09）*：SQLite spool（不是内存环形缓冲——进程被杀时内存里的东西正好没了），
+  15 秒一条，2400 条上限丢最旧；序号跨会话连续；ack 只推进游标不删本地记录
+  （删了就会出现「刚同步完就崩，报不出最后一条指标」）；崩溃按 boot_id 区分 `host_restarted` 与 `agent_killed`，
+  带 dmesg 尾部。真机验证：kill -9 → 重启后事件到达且样本 1..5 无缺口；控制面停 70 秒 → 恢复后补传 1..13 无重复。
 - **T3 服务端**：失联前 N 条指标时间线、分级告警（1 周期提醒 / 3 周期事件）、控制台可见。
+  *部分完成（2026-12-09）*：`GET /api/v1/assets/{id}/blackbox` 返回样本、缺口区间、静默时长、崩溃事件；
+  崩溃事件落 `asset_crash_events` 并走既有 webhook（按 kind+时间去重，重发不重复推送），正文带最后一条指标。
+  控制台页面待前端（Opus）实现。
 
 验收：
 1. 真机 `stress-ng` 打满内存/CPU，抓到最后心跳与恢复后的补传，数据不缺号；

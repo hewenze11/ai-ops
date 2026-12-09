@@ -22,6 +22,7 @@
 #   --bind 0.0.0.0       监听地址（默认 0.0.0.0；只想本机访问填 127.0.0.1）
 #   --dir /opt/ai-ops    安装目录
 #   --image <ref>        指定镜像（默认 ghcr.io/hewenze11/ai-ops:latest）
+#   --no-hardening       不写资源保护（OOM 优先级/CPU/IO 权重）
 #   -y, --yes            不交互，缺环境时直接装
 set -euo pipefail
 
@@ -31,6 +32,7 @@ DIR="${AI_OPS_DIR:-/opt/ai-ops}"
 PORT="8765"
 BIND="0.0.0.0"
 ASSUME_YES=0
+HARDENING=1
 RELEASE_BASE="${AI_OPS_RELEASE_BASE:-https://github.com/hewenze11/ai-ops/releases/latest/download}"
 
 while [ $# -gt 0 ]; do
@@ -39,6 +41,7 @@ while [ $# -gt 0 ]; do
     --bind) BIND="$2"; shift 2 ;;
     --dir) DIR="$2"; shift 2 ;;
     --image) IMAGE="$2"; shift 2 ;;
+    --no-hardening) HARDENING=0; shift ;;
     -y|--yes) ASSUME_YES=1; shift ;;
     -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) printf '未知参数：%s（用 --help 看用法）\n' "$1" >&2; exit 2 ;;
@@ -199,6 +202,42 @@ services:
 EOF
 ok "已写入 $DIR/compose.yaml"
 
+# Resource protection lives in an override file on purpose: Compose loads
+# compose.override.yaml automatically, so a later `docker compose up -d` keeps it
+# without anyone remembering an extra -f flag.
+OVERRIDE="$DIR/compose.override.yaml"
+if [ "$HARDENING" -eq 1 ]; then
+  cat >"$OVERRIDE" <<'EOF'
+# Weights, not quotas: when the machine is idle the control plane may still use
+# all of it; when the machine is starving, it is reclaimed last and is the last
+# thing the OOM killer looks at. A control plane that dies first cannot tell you
+# the machine died — which is the entire point of running one.
+services:
+  control:
+    oom_score_adj: -900
+    # Docker exposes only the soft floor (memory.low).
+    mem_reservation: 64m
+    # Docker converts shares to cgroup v2 cpu.weight non-linearly
+    # (1024 -> 100, 2048 -> 174); 2432 is what actually lands on 2x.
+    cpu_shares: 2432
+    blkio_config:
+      weight: 30        # -> io.weight ~203 on cgroup v2
+EOF
+  # An unknown key aborts `up` instead of being ignored, and older Docker or
+  # python docker-compose rejects some of these. Prove it parses first, then fall
+  # back to a plain start rather than leaving the user with a broken install.
+  if ( cd "$DIR" && $COMPOSE --env-file ai-ops.env config -q >/dev/null 2>&1 ); then
+    ok "已启用资源保护：OOM 优先级 -900、CPU/IO 权重 2 倍、内存软下限 64M"
+  else
+    mv "$OVERRIDE" "$OVERRIDE.unsupported"
+    warn "当前 Docker/Compose 版本不支持这些参数，已跳过资源保护（不影响使用）"
+    warn "升级 Docker 后可重跑本脚本，或手工把 $OVERRIDE.unsupported 改回 .yaml 再验证"
+  fi
+else
+  rm -f "$OVERRIDE"
+  ok "已按 --no-hardening 跳过资源保护"
+fi
+
 # ------------------------------------------------------------ 3. 拿到镜像
 # 优先走镜像仓库。拉不到（网络受限、仓库需要登录）时改用发布包里的镜像
 # 文件，这是国内网络最常见的失败点，所以必须有这条退路。
@@ -282,6 +321,15 @@ fi
 printf '\n'
 if [ "$ready" -eq 1 ]; then ok "服务已就绪"; else warn "服务还没通过健康检查，可能仍在启动：cd $DIR && $COMPOSE logs -f control"; fi
 
+# The closing text must match what actually happened, not what we intended:
+# a "protected" note after a --no-hardening install is worse than no note.
+if [ -f "$DIR/compose.override.yaml" ]; then
+  HARDEN_NOTE="资源保护（$DIR/compose.override.yaml）：OOM 优先级 -900、CPU/IO 权重 2 倍、内存软下限 64M。
+不需要就删掉这个文件（或在安装时加 --no-hardening），不影响功能，只影响压力下谁先死。"
+else
+  HARDEN_NOTE="资源保护未启用（安装时用了 --no-hardening，或当前 Docker 不支持这些参数）。"
+fi
+
 cat <<EOF
 
 ────────────────────────────────────────────
@@ -306,7 +354,9 @@ cat <<EOF
   升级     cd $DIR && $COMPOSE --env-file ai-ops.env pull && $COMPOSE --env-file ai-ops.env up -d
   停止     cd $DIR && $COMPOSE down     （不要加 -v，会删数据）
 
-提示：默认监听 0.0.0.0:$PORT，请确认云安全组已放通该端口；
+$HARDEN_NOTE
+
+提示：当前监听 ${BIND}:${PORT}，请确认云安全组已放通该端口；
      长期对外使用请在前面加 HTTPS 反向代理，别把 Token 走明文网络。
 EOF
 

@@ -16,7 +16,9 @@ CREATE TABLE IF NOT EXISTS controller_observations(
  asset_id TEXT PRIMARY KEY REFERENCES assets(id), controller TEXT NOT NULL, observed_at REAL NOT NULL);
 """
 from . import heartbeat_telemetry
+from . import blackbox
 SCHEMA += heartbeat_telemetry.SCHEMA
+SCHEMA += blackbox.SCHEMA
 RETENTION_SECONDS = 86400
 INTERVAL = 10
 INVENTORY_ID = 'system-asset-inventory'
@@ -160,6 +162,23 @@ def install_observability(app, transaction, admin):
             summary = heartbeat_telemetry.view(db, asset_id, now)
         return {'items': rows, 'next_after': rows[-1]['seq'] if rows else after, 'retention_hours': 24,
                 'view': view, 'summary': summary}
+
+    @app.get('/api/v1/assets/{asset_id}/blackbox', dependencies=[Depends(admin)])
+    def blackbox_timeline(asset_id: str, limit: int = 60):
+        """What the machine was doing right before it went quiet.
+
+        Read-only and bounded: a stale asset returns the last recorded minutes
+        rather than an empty page, because that history is exactly what an
+        operator opens after an outage.
+        """
+        if not 1 <= limit <= 500:
+            raise HTTPException(422, 'Invalid limit')
+        with transaction() as db:
+            if not db.execute('SELECT 1 FROM assets WHERE id=?', (asset_id,)).fetchone():
+                raise HTTPException(404, 'Asset not found')
+            from .blackbox import view as blackbox_view
+            return blackbox_view(db, asset_id, time.time(), limit) or {'samples': [], 'events': [],
+                                                                       'gap_ranges': [], 'samples_seen': 0}
 
     @app.get('/api/v1/documents/system-asset-inventory', dependencies=[Depends(admin)])
     def inventory(role_id: str | None = None, execution_users: str | None = None):

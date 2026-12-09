@@ -72,6 +72,7 @@ class Strict(BaseModel):
 
 
 from .heartbeat_telemetry import Telemetry
+from .blackbox import Payload as BlackBoxPayload
 
 
 class Heartbeat(Strict):
@@ -92,6 +93,11 @@ class Heartbeat(Strict):
     # pre-§52 Agent still reports successfully.
     waiting_controllers: int | None = Field(default=None, ge=0, le=1000)
     max_concurrent_tasks: int | None = Field(default=None, ge=1, le=1000)
+    # Protocol 1.3: pressure samples and life-cycle events the agent recorded
+    # before this connection existed. Optional, so an older strict service can
+    # reject only this field (the agent then stops sending it) and still accept
+    # the heartbeat itself -- losing a report must never cost the presence.
+    blackbox: BlackBoxPayload | None = None
 
 
 class Control(Strict):
@@ -139,6 +145,21 @@ def install_execution(app, transaction, audit, admin, agent_auth, policy=None):
             agent_auth(db, asset_id, authorization)
             old = db.execute('SELECT * FROM agent_presence WHERE asset_id=?', (asset_id,)).fetchone()
             now = time.time()
+            answer = {'accepted': True, 'server_time': now, 'offline_after_seconds': 30}
+            # Stored before the presence update: the evidence has to be in the
+            # database even if everything below this line decides to ignore it.
+            if body.blackbox is not None:
+                if body.blackbox.session_id != body.instance_id:
+                    raise HTTPException(422, 'Black box session must match instance_id')
+                from .blackbox import record as record_blackbox
+                stored = record_blackbox(db, asset_id, body.blackbox, now)
+                answer['blackbox_ack'] = stored['ack']
+                if stored['new_events']:
+                    # A crash is an event, not just a row: it has to reach the
+                    # same channel as an outage, or the operator learns about it
+                    # only by opening the console after the fact.
+                    from .asset_lifecycle import report_crash_events
+                    report_crash_events(transaction, audit, db, asset_id, stored['new_events'], now)
             from .observability import heartbeat_sample
             if body.heartbeat_telemetry is not None:
                 if body.heartbeat_telemetry.session_id != body.instance_id:
@@ -148,19 +169,28 @@ def install_execution(app, transaction, audit, admin, agent_auth, policy=None):
                     # Late evidence can repair a gap, but cannot roll back busy
                     # ownership or resurrect a previous startup's presence.
                     heartbeat_sample(db, asset_id, now)
-                    return {'accepted': True, 'server_time': now, 'offline_after_seconds': 30}
+                    return answer
             heartbeat_sample(db, asset_id, now)
             from .observability import record_state
             record_state(db, asset_id, body, now)
             db.execute('INSERT INTO agent_presence(asset_id,instance_id,agent_version,protocol_version,last_seen,busy,busy_by,busy_task,waiting_controllers,max_concurrent_tasks) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(asset_id) DO UPDATE SET instance_id=excluded.instance_id,agent_version=excluded.agent_version,protocol_version=excluded.protocol_version,last_seen=excluded.last_seen,busy=excluded.busy,busy_by=excluded.busy_by,busy_task=excluded.busy_task,waiting_controllers=excluded.waiting_controllers,max_concurrent_tasks=excluded.max_concurrent_tasks', (asset_id, body.instance_id, body.agent_version, body.protocol_version, now, 1 if body.busy else 0, body.busy_by, body.busy_task, body.waiting_controllers, body.max_concurrent_tasks))
             if old is None or old['instance_id'] != body.instance_id or now - old['last_seen'] > 30:
-                audit(db, 'agent.connected', asset_id, 'agent:' + asset_id, body.model_dump())
+                # The samples and the kernel tail are already stored in their own
+                # tables; copying them into the audit log would double the bytes
+                # for one connect and bury the audit trail in dmesg noise.
+                audited = body.model_dump()
+                if body.blackbox is not None:
+                    audited['blackbox'] = {'spool_id': body.blackbox.spool_id,
+                                           'samples': len(body.blackbox.samples),
+                                           'events': len(body.blackbox.events),
+                                           'pending_samples': body.blackbox.pending_samples}
+                audit(db, 'agent.connected', asset_id, 'agent:' + asset_id, audited)
             # A host that just came back clears the offline debounce, so it can
             # emit a fresh offline event only after it goes silent again.
             if old is not None and now - old['last_seen'] > 30:
                 from .asset_lifecycle import note_seen
                 db.execute('DELETE FROM asset_offline_events WHERE asset_id=?', (asset_id,))
-            return {'accepted': True, 'server_time': now, 'offline_after_seconds': 30}
+            return answer
 
     def busy_owner(db, asset_id, now):
         """Return (busy_by, busy_task) when the asset's live agent is executing.

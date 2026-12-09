@@ -87,6 +87,8 @@ def prune(db, audit, policy, now=None):
     db.execute('DELETE FROM heartbeat_samples WHERE received_at<?', (now - 86400,))
     from .heartbeat_telemetry import prune as prune_heartbeats
     prune_heartbeats(db, now)
+    from .blackbox import prune as prune_blackbox
+    prune_blackbox(db, now)
     rows = _archive_rows(db)
     # Group by task so a task's stdout and stderr are pruned together and the
     # "keep the newest N tasks" floor counts tasks, not streams.

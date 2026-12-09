@@ -51,6 +51,11 @@ CREATE TABLE IF NOT EXISTS asset_offline_events(
  seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
  asset_id TEXT NOT NULL, silent_for REAL NOT NULL, last_seen REAL,
  emitted_at REAL NOT NULL, delivered INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS asset_crash_events(
+ seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, asset_id TEXT NOT NULL,
+ kind TEXT NOT NULL, crashed_at REAL NOT NULL, received_at REAL NOT NULL,
+ detail TEXT NOT NULL DEFAULT '{}', delivered INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(asset_id, kind, crashed_at));
 """
 
 
@@ -404,6 +409,85 @@ def _fanout_offline(transaction, audit, event, now):
             db.execute('UPDATE asset_offline_events SET delivered=1 WHERE id=?', (event['id'],))
             audit(db, 'asset.offline_queued', event['asset_id'], 'service',
                   {'event_id': event['id'], 'channel': cfg['channel']})
+
+
+CRASH_TEXT = {
+    'host_restarted': '主机重启过（上次运行未正常结束，且内核启动标识已变）',
+    'agent_killed': 'Agent 进程被杀或崩溃（主机未重启）',
+}
+
+
+def report_crash_events(transaction, audit, db, asset_id, events, now):
+    """Turn a reported crash into a durable event and one push.
+
+    Called from the heartbeat transaction, which is why it takes `db` directly
+    instead of opening its own: the event and the acknowledgement must land
+    together, or the agent would be told "stored" for something we then failed
+    to record.
+
+    Dedupe is (asset, kind, crashed_at): a lost acknowledgement makes the agent
+    resend the same event, and the second copy must not page anyone again.
+    """
+    import uuid as _uuid
+    created = []
+    for event in events:
+        row = db.execute('INSERT OR IGNORE INTO asset_crash_events(id,asset_id,kind,crashed_at,'
+                         'received_at,detail,delivered) VALUES(?,?,?,?,?,?,0)',
+                         (str(_uuid.uuid4()), asset_id, event['kind'], event['at'], now, '{}'))
+        if row.rowcount:
+            created.append(event)
+    if not created:
+        return []
+    for event in created:
+        db.execute('UPDATE asset_crash_events SET detail=? WHERE asset_id=? AND kind=? AND crashed_at=?',
+                   (json.dumps({'session': event.get('session_id')}, ensure_ascii=False),
+                    asset_id, event['kind'], event['at']))
+        audit(db, 'asset.crash_reported', asset_id, 'agent:' + asset_id,
+              {'kind': event['kind'], 'crashed_at': event['at']})
+    _fanout_crashes(db, audit, asset_id, created, now)
+    return created
+
+
+def _fanout_crashes(db, audit, asset_id, events, now):
+    """One push per reported crash, on the same webhook as every other signal.
+
+    Uses the caller's open transaction on purpose: the durable event and the
+    push row must commit together with the heartbeat that reported them. Opening
+    a second connection here would deadlock against the write lock the heartbeat
+    already holds.
+    """
+    from .alert_notify import enqueue_notification
+    cfg = db.execute('SELECT * FROM alert_notify_config WHERE id=1 AND enabled=1').fetchone()
+    if cfg is None:
+        return
+    asset = db.execute('SELECT name FROM assets WHERE id=?', (asset_id,)).fetchone()
+    from .blackbox import view as blackbox_view
+    evidence = blackbox_view(db, asset_id, now, limit=5)
+    for event in events:
+        row = db.execute('SELECT * FROM asset_crash_events WHERE asset_id=? AND kind=? AND crashed_at=?',
+                         (asset_id, event['kind'], event['at'])).fetchone()
+        if row is None:
+            continue
+        lines = ['资产:%s（%s）' % (asset_id, asset['name'] if asset else ''),
+                 '事件:' + CRASH_TEXT.get(event['kind'], event['kind']),
+                 '上报时间:收到于 %d 秒前' % int(now - row['received_at'])]
+        samples = (evidence or {}).get('samples') or []
+        if samples:
+            last = samples[-1]
+            lines += ['', '失联前最后一条指标:',
+                      '时间偏移:%d 秒前' % int(now - last['received_at']),
+                      '负载(1分钟):%s  内存占用:%s%%' % (last['load1'], last['mem_used_pct']),
+                      '当时活动:%s' % last['activity']]
+        lines += ['', '完整时间线在控制台该资产的「黑匣子」里。']
+        notify_id = enqueue_notification(
+            db, turn_id=None, dedupe_key='crash:%s:%s:%s' % (asset_id, event['kind'], event['at']),
+            url=cfg['url'], channel=cfg['channel'],
+            title='[宕机事件] ' + (asset['name'] if asset else asset_id),
+            body='\n'.join(lines), alarm_state='firing')
+        if notify_id is not None:
+            db.execute('UPDATE asset_crash_events SET delivered=1 WHERE id=?', (row['id'],))
+            audit(db, 'asset.crash_queued', asset_id, 'service',
+                  {'channel': cfg['channel'], 'kind': event['kind']})
 
 
 def start_offline_worker(transaction, audit, poll_seconds=15):

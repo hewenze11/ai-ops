@@ -14,6 +14,9 @@ const tabs = [
   { to: "/tasks", label: "定制任务" },
   { to: "/runs", label: "执行" },
   { to: "/documents", label: "文档" },
+  // 自检 sits after the data pages and before 高级: it is where you land when
+  // something looks wrong, not a setting you visit in passing.
+  { to: "/doctor", label: "自检" },
   { to: "/advanced", label: "高级" },
 ] as const;
 

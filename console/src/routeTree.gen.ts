@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as AdvancedRouteImport } from './routes/advanced'
+import { Route as DoctorRouteImport } from './routes/doctor'
 import { Route as LogsRouteImport } from './routes/logs'
 import { Route as CredentialsIndexRouteImport } from './routes/credentials.index'
 import { Route as CredentialsIdRouteImport } from './routes/credentials.$id'
@@ -33,6 +34,11 @@ const IndexRoute = IndexRouteImport.update({
 const AdvancedRoute = AdvancedRouteImport.update({
   id: '/advanced',
   path: '/advanced',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DoctorRoute = DoctorRouteImport.update({
+  id: '/doctor',
+  path: '/doctor',
   getParentRoute: () => rootRouteImport,
 } as any)
 const LogsRoute = LogsRouteImport.update({
@@ -104,6 +110,7 @@ const TasksIdRoute = TasksIdRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/advanced': typeof AdvancedRoute
+  '/doctor': typeof DoctorRoute
   '/logs': typeof LogsRoute
   '/credentials/$id': typeof CredentialsIdRoute
   '/documents/$id': typeof DocumentsIdRoute
@@ -121,6 +128,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/advanced': typeof AdvancedRoute
+  '/doctor': typeof DoctorRoute
   '/logs': typeof LogsRoute
   '/credentials/$id': typeof CredentialsIdRoute
   '/documents/$id': typeof DocumentsIdRoute
@@ -139,6 +147,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/advanced': typeof AdvancedRoute
+  '/doctor': typeof DoctorRoute
   '/logs': typeof LogsRoute
   '/credentials/$id': typeof CredentialsIdRoute
   '/documents/$id': typeof DocumentsIdRoute
@@ -158,6 +167,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/advanced'
+    | '/doctor'
     | '/logs'
     | '/credentials/$id'
     | '/documents/$id'
@@ -175,6 +185,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/advanced'
+    | '/doctor'
     | '/logs'
     | '/credentials/$id'
     | '/documents/$id'
@@ -192,6 +203,7 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/advanced'
+    | '/doctor'
     | '/logs'
     | '/credentials/$id'
     | '/documents/$id'
@@ -210,6 +222,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   AdvancedRoute: typeof AdvancedRoute
+  DoctorRoute: typeof DoctorRoute
   LogsRoute: typeof LogsRoute
   CredentialsIdRoute: typeof CredentialsIdRoute
   DocumentsIdRoute: typeof DocumentsIdRoute
@@ -239,6 +252,13 @@ declare module '@tanstack/react-router' {
       path: '/advanced'
       fullPath: '/advanced'
       preLoaderRoute: typeof AdvancedRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/doctor': {
+      id: '/doctor'
+      path: '/doctor'
+      fullPath: '/doctor'
+      preLoaderRoute: typeof DoctorRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/logs': {
@@ -338,6 +358,7 @@ declare module '@tanstack/react-router' {
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AdvancedRoute: AdvancedRoute,
+  DoctorRoute: DoctorRoute,
   LogsRoute: LogsRoute,
   CredentialsIdRoute: CredentialsIdRoute,
   DocumentsIdRoute: DocumentsIdRoute,

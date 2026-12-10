@@ -87,3 +87,26 @@ Agent 以 root 运行才能切换到允许的普通账号时，单元**不能**�
 - root 运行以切账号：改用有界 capability 集（`CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_OVERRIDE CAP_KILL CAP_SETPCAP CAP_SYS_PTRACE`），最小权限由**账号白名单**保证，而非该标志。
 
 见 `ai_ops_agent/service.py` 的 `HARDEN_ROOT` / `HARDEN_SWITCH`，以及 `tests/test_service.py` 对应用例。
+
+## 自检：先问机器，再问人
+
+两条入口，同一套检查、同一套人话：
+
+- 命令行：`ai-ops-doctor`（在宿主机上跑，能看到宿主层的东西：磁盘、sudo、kdump、时钟）
+- 接口：`GET /api/v1/doctor`（管理令牌；控制台「自检」页用的就是它）
+
+检查项：Python 版本、管理员令牌（存在/权限/长度/是否用环境变量传）、数据库完整性、
+磁盘空间、监听端口、时钟同步、免密 sudo、控制台静态资源、Agent 在线与版本。
+每一项都对应一次真实故障，输出末尾是「怎么改」，不是堆栈。
+有失败时命令行退出码为 1，警告不影响退出码。
+
+服务内视角与宿主视角的差别是**写明的**，不是悄悄少一行：
+
+- 磁盘是容器的盘，不是宿主的；
+- 容器里没有 `sudo`、也没有 `timedatectl`，这两项在接口里降级为警告并说明原因；
+- 「端口有没有在听」由「本次请求就是从这个端口进来的」直接回答——容器里做的 bind 探测
+  只会误报，因此接口把这一行替换为事实陈述。
+
+`GET /api/v1/doctor?model=true` 会真的向模型服务发一个最小请求（消耗少量 token），
+用于确认 Key/BaseURL 是否可用；默认不发。控制台里这一项在开关后面，且开启后要再点一次
+「重新检查」才生效——避免有人只是点着玩就花掉额度。

@@ -54,23 +54,101 @@ export type NameList = {
   rules: NameListRule[];
 };
 
-export type Bindings = Record<string, { readonly_list: string | null; write_list: string | null; deny_list: string | null }>;
+export type Bindings = Record<
+  string,
+  { readonly_list: string | null; write_list: string | null; deny_list: string | null }
+>;
 
 export type Health = {
   asset_id: string;
   connection_type: string;
   online: boolean;
   health_state: string;
-  execution_state: string | null;
+  // The service sends a number (1 idle / 2 busy here / 3 busy elsewhere / 4 stale);
+  // older builds sent words. Both are accepted, so the comparison never silently
+  // fails the way `=== "busy"` did against numeric payloads.
+  execution_state: number | string | null;
   state_history?: { at: number; state: string | null; source: string }[];
   // "ssh_on_demand" for SSH connectors: no heartbeat exists, so online/health_state
   // carry no meaning for them. Heartbeat-backed assets omit it or use another value.
   health_source?: string;
+  // Seconds since the last heartbeat, measured by the service. Null/absent means
+  // "no heartbeat to measure" (fresh asset, SSH, local) — which is not zero.
+  // The console displays this number instead of subtracting from Date.now():
+  // the operator's clock can be minutes off, and then the counter would
+  // contradict the 在线/离线 badge right next to it.
+  silent_for?: number | null;
+  offline_ttl_seconds?: number;
+  // The detector's own thresholds. The empty state states them, so it reads
+  // them instead of repeating 90/300: retuning detection must not leave the
+  // console claiming a window that is no longer in effect.
+  offline_tiers_seconds?: { reminder: number; event: number };
 };
 
 /** SSH connectors are dialled on demand and never send heartbeats. */
 export function isOnDemandSsh(health: Health | null | undefined, connectionType?: string): boolean {
-  return connectionType === "ssh" || health?.connection_type === "ssh" || health?.health_source === "ssh_on_demand";
+  return (
+    connectionType === "ssh" ||
+    health?.connection_type === "ssh" ||
+    health?.health_source === "ssh_on_demand"
+  );
+}
+
+/**
+ * 注册了、但从未上报过心跳的 Agent。
+ *
+ * `silent_for === null` 在 agent 上只有一种含义：服务端没有 `last_seen` 可以相减
+ * —— 它一次都没有连上来。这和"静默 0 秒"是两件事，也和"刚刚失联"不同：
+ * 失联至少有一个可以计时的起点，而它没有。页面不能把两种情况都说成「离线」，
+ * 否则运维查不到到底是掉线了还是根本没配置通。
+ */
+export function neverReportedHeartbeat(health: Health | null | undefined): boolean {
+  if (!health) return false;
+  if (health.health_source !== "agent_heartbeat") return false;
+  if (health.online) return false;
+  return health.silent_for === null || health.silent_for === undefined;
+}
+
+/** 健康状态的中文说法。服务端给枚举，页面不能把 `offline` 直接摊到用户面前。 */
+const healthStateLabels: Record<string, string> = {
+  healthy: "正常",
+  degraded: "告警",
+  offline: "离线",
+  disabled: "已停用",
+  unknown: "未知",
+};
+
+export function healthText(health: Health | null | undefined, connectionType?: string): string {
+  if (isOnDemandSsh(health, connectionType)) return "按需连接";
+  if (!health) return "无数据";
+  if (neverReportedHeartbeat(health)) return "从未上报心跳";
+  return healthStateLabels[health.health_state ?? ""] ?? health.health_state ?? "—";
+}
+
+/**
+ * 执行状态的编码是服务端定义的：1 空闲、2 本控制器正在工作、3 另一控制器在工作、
+ * 4 心跳超过 30 秒没有更新、null 协议 1.2 之前不上报。页面以前把它们当字符串比
+ * 对（`execution_state === "busy"`），永远不成立，于是任何机器都显示「空闲」。
+ */
+export function executionText(health: Health | null | undefined): string {
+  if (!health) return "—";
+  if (neverReportedHeartbeat(health)) return "—";
+  switch (health.execution_state) {
+    case 1:
+    case "idle":
+      return "空闲";
+    case 2:
+    case "busy":
+      return "工作";
+    case 3:
+    case "waiting":
+      return "被其他控制器占用";
+    case 4:
+    case "stale":
+      return "状态已过期";
+    default:
+      return "—";
+  }
 }
 
 /** Result of `POST /api/v1/assets/{id}/ssh/check`. */
@@ -89,6 +167,9 @@ export type Asset = {
   tags: string[];
   local_enabled: boolean | null;
   health: Health | null;
+  // 当前这段沉默的账本（服务端在机器恢复心跳时清空），不是历史。
+  // 历史看审计流，见 lib/offline.ts。
+  offline_events?: import("./offline").OfflineEvent[];
 };
 
 export type Role = {
@@ -288,7 +369,8 @@ export const readAssets = () => api.get<Asset[]>("/api/v1/assets");
 export const readAsset = (id: string) => api.get<Asset>(`/api/v1/assets/${encodeURIComponent(id)}`);
 export const readRoles = () => api.get<Role[]>("/api/v1/roles");
 export const readRole = (id: string) => api.get<Role>(`/api/v1/roles/${encodeURIComponent(id)}`);
-export const readRoleModel = (id: string) => api.get<RoleModel>(`/api/v1/roles/${encodeURIComponent(id)}/model`);
+export const readRoleModel = (id: string) =>
+  api.get<RoleModel>(`/api/v1/roles/${encodeURIComponent(id)}/model`);
 export const readTurns = (roleId: string, limit = 50) =>
   api.get<Turn[]>(`/api/v1/roles/${encodeURIComponent(roleId)}/turns`, { limit });
 export const readTurn = (id: string) => api.get<Turn>(`/api/v1/turns/${encodeURIComponent(id)}`);
@@ -300,7 +382,8 @@ export const readOverview = () => api.get<Overview>("/api/v1/console/overview");
 export const readAudit = (limit = 100) => api.get<AuditEvent[]>("/api/v1/audit", { limit });
 
 export const readRuns = () => api.get<RunTask[]>("/api/v1/console/tasks");
-export const readRun = (id: string) => api.get<RunTaskDetail>(`/api/v1/tasks/${encodeURIComponent(id)}`);
+export const readRun = (id: string) =>
+  api.get<RunTaskDetail>(`/api/v1/tasks/${encodeURIComponent(id)}`);
 
 export type RuntimeModel = {
   worker_running: boolean;
@@ -336,32 +419,49 @@ export const createConsoleRole = (body: { id: string; name: string; model: Indep
 export const updateRole = (id: string, body: { name?: string; prompt?: string }) =>
   api.put<Role>(`/api/v1/roles/${encodeURIComponent(id)}`, body);
 
-export const retireRole = (id: string) => api.del<unknown>(`/api/v1/roles/${encodeURIComponent(id)}`);
+export const retireRole = (id: string) =>
+  api.del<unknown>(`/api/v1/roles/${encodeURIComponent(id)}`);
 
-export const saveRoleModel = (id: string, body: Partial<RoleModel> & { api_key?: string; clear_api_key?: boolean }) =>
-  api.put<RoleModel>(`/api/v1/roles/${encodeURIComponent(id)}/model`, body);
+export const saveRoleModel = (
+  id: string,
+  body: Partial<RoleModel> & { api_key?: string; clear_api_key?: boolean },
+) => api.put<RoleModel>(`/api/v1/roles/${encodeURIComponent(id)}/model`, body);
 
-export const forkMode = (id: string, body: { name: string; description?: string; readonly_list?: string | null; write_list?: string | null; deny_list?: string | null }) =>
-  api.post<Mode>(`/api/v1/modes/${encodeURIComponent(id)}/fork`, body);
+export const forkMode = (
+  id: string,
+  body: {
+    name: string;
+    description?: string;
+    readonly_list?: string | null;
+    write_list?: string | null;
+    deny_list?: string | null;
+  },
+) => api.post<Mode>(`/api/v1/modes/${encodeURIComponent(id)}/fork`, body);
 
-export const deleteMode = (id: string) => api.del<unknown>(`/api/v1/modes/${encodeURIComponent(id)}`);
+export const deleteMode = (id: string) =>
+  api.del<unknown>(`/api/v1/modes/${encodeURIComponent(id)}`);
 
 /** Built-in modes only: the binding table the engine snapshots per turn. */
-export const saveBinding = (mode: string, body: { readonly_list?: string | null; write_list?: string | null; deny_list?: string | null }) =>
-  api.put<Bindings>(`/api/v1/name-list-bindings/${encodeURIComponent(mode)}`, body);
+export const saveBinding = (
+  mode: string,
+  body: { readonly_list?: string | null; write_list?: string | null; deny_list?: string | null },
+) => api.put<Bindings>(`/api/v1/name-list-bindings/${encodeURIComponent(mode)}`, body);
 
 /**
  * Derived modes: PUT /modes/{id} replaces name, description AND the three list
  * slots together (absent slot = null), so callers must always send the full
  * triple or they unbind lists by accident.
  */
-export const saveDerivedMode = (id: string, body: {
-  name: string;
-  description: string;
-  readonly_list: string | null;
-  write_list: string | null;
-  deny_list: string | null;
-}) => api.put<Mode>(`/api/v1/modes/${encodeURIComponent(id)}`, body);
+export const saveDerivedMode = (
+  id: string,
+  body: {
+    name: string;
+    description: string;
+    readonly_list: string | null;
+    write_list: string | null;
+    deny_list: string | null;
+  },
+) => api.put<Mode>(`/api/v1/modes/${encodeURIComponent(id)}`, body);
 
 // ---------------------------------------------------------------- name lists
 
@@ -378,8 +478,20 @@ export type ListCheck = {
   list_id: string;
   deny_list: string | null;
   rule_count: number;
-  dead_rules: { rule_id: string; action: string; scope: string; covered_by: string; [k: string]: unknown }[];
-  overlaps: { action: string; allow_rule: string; deny_rule: string; hosts_affected: string[]; [k: string]: unknown }[];
+  dead_rules: {
+    rule_id: string;
+    action: string;
+    scope: string;
+    covered_by: string;
+    [k: string]: unknown;
+  }[];
+  overlaps: {
+    action: string;
+    allow_rule: string;
+    deny_rule: string;
+    hosts_affected: string[];
+    [k: string]: unknown;
+  }[];
   [key: string]: unknown;
 };
 
@@ -425,8 +537,20 @@ export type LogItem = {
 
 export type LogPage = { items: LogItem[]; next_before: string | null };
 
-export const readLogs = (query: { kind?: string; role_id?: string; asset_id?: string; before?: string; limit?: number }) =>
-  api.get<LogPage>("/api/v1/logs", { kind: query.kind || "all", role_id: query.role_id || undefined, asset_id: query.asset_id || undefined, before: query.before, limit: query.limit ?? 200 });
+export const readLogs = (query: {
+  kind?: string;
+  role_id?: string;
+  asset_id?: string;
+  before?: string;
+  limit?: number;
+}) =>
+  api.get<LogPage>("/api/v1/logs", {
+    kind: query.kind || "all",
+    role_id: query.role_id || undefined,
+    asset_id: query.asset_id || undefined,
+    before: query.before,
+    limit: query.limit ?? 200,
+  });
 
 export type HeartbeatItem = {
   id: string;
@@ -452,7 +576,11 @@ export type HeartbeatPage = {
 };
 
 export const readHeartbeatLogs = (query: { asset_id?: string; before?: string; limit?: number }) =>
-  api.get<HeartbeatPage>("/api/v1/logs/heartbeats", { asset_id: query.asset_id || undefined, before: query.before, limit: query.limit ?? 200 });
+  api.get<HeartbeatPage>("/api/v1/logs/heartbeats", {
+    asset_id: query.asset_id || undefined,
+    before: query.before,
+    limit: query.limit ?? 200,
+  });
 
 export type LogGroup = {
   id: string;
@@ -469,15 +597,38 @@ export type LogGroup = {
   state?: string | null;
 };
 
-export type LogGroupPage = { items: LogGroup[]; next_before: string | null; timezone: string; snapshot_seq: number };
+export type LogGroupPage = {
+  items: LogGroup[];
+  next_before: string | null;
+  timezone: string;
+  snapshot_seq: number;
+};
 
-export const readLogGroups = (query: { role_id?: string; day?: string; before?: string; limit?: number }) =>
-  api.get<LogGroupPage>("/api/v1/logs/groups", { role_id: query.role_id || undefined, day: query.day || undefined, before: query.before, limit: query.limit ?? 30 });
+export const readLogGroups = (query: {
+  role_id?: string;
+  day?: string;
+  before?: string;
+  limit?: number;
+}) =>
+  api.get<LogGroupPage>("/api/v1/logs/groups", {
+    role_id: query.role_id || undefined,
+    day: query.day || undefined,
+    before: query.before,
+    limit: query.limit ?? 30,
+  });
 
-export type GroupEvent = AuditEvent & { turn_id: string | null; role_id: string | null; task_id: string | null; day: string };
+export type GroupEvent = AuditEvent & {
+  turn_id: string | null;
+  role_id: string | null;
+  task_id: string | null;
+  day: string;
+};
 
 export const readLogGroupEvents = (groupId: string, after = 0) =>
-  api.get<{ items: GroupEvent[]; next_after: number | null }>(`/api/v1/logs/groups/${encodeURIComponent(groupId)}/events`, { after, limit: 200 });
+  api.get<{ items: GroupEvent[]; next_after: number | null }>(
+    `/api/v1/logs/groups/${encodeURIComponent(groupId)}/events`,
+    { after, limit: 200 },
+  );
 
 // ---------------------------------------------------------------- credentials
 
@@ -502,20 +653,34 @@ export const credentialKindLabels: Record<string, string> = {
 };
 
 /** Detail route id: a handle is keyed by (asset, id), so both go in the URL. */
-export const credentialRouteId = (item: Pick<CredentialHandle, "asset_id" | "id">) => `${item.asset_id}~${item.id}`;
+export const credentialRouteId = (item: Pick<CredentialHandle, "asset_id" | "id">) =>
+  `${item.asset_id}~${item.id}`;
 
 export const readCredentials = () =>
-  api.get<{ items: CredentialHandle[]; counts_by_asset: Record<string, number>; note: string }>("/api/v1/credentials");
+  api.get<{ items: CredentialHandle[]; counts_by_asset: Record<string, number>; note: string }>(
+    "/api/v1/credentials",
+  );
 
 export const readAssetCredentials = (assetId: string) =>
-  api.get<{ items: CredentialHandle[] }>(`/api/v1/assets/${encodeURIComponent(assetId)}/credentials`, { include_dismissed: true });
+  api.get<{ items: CredentialHandle[] }>(
+    `/api/v1/assets/${encodeURIComponent(assetId)}/credentials`,
+    { include_dismissed: true },
+  );
 
-export const annotateCredential = (assetId: string, id: string, body: { name?: string; note?: string }) =>
-  api.put<CredentialHandle>(`/api/v1/assets/${encodeURIComponent(assetId)}/credentials/${encodeURIComponent(id)}`, body);
+export const annotateCredential = (
+  assetId: string,
+  id: string,
+  body: { name?: string; note?: string },
+) =>
+  api.put<CredentialHandle>(
+    `/api/v1/assets/${encodeURIComponent(assetId)}/credentials/${encodeURIComponent(id)}`,
+    body,
+  );
 
 export const readCredentialHistory = (assetId: string, id: string) =>
   api.get<{ seq: number; event: string; actor: string; detail: string; created_at: number }[]>(
-    `/api/v1/assets/${encodeURIComponent(assetId)}/credentials/${encodeURIComponent(id)}/history`);
+    `/api/v1/assets/${encodeURIComponent(assetId)}/credentials/${encodeURIComponent(id)}/history`,
+  );
 
 export type AssetConnection = {
   connection_type: string;
@@ -613,18 +778,28 @@ export type BlackBoxView = {
 export const readAssetBlackbox = (id: string) =>
   api.get<BlackBoxView>(`/api/v1/assets/${encodeURIComponent(id)}/blackbox`, { limit: 60 });
 
-export const sendMessage = (roleId: string, body: {
-  text: string;
-  idempotency_key: string;
-  mode: string;
-  execution_users?: string[];
-}) => api.post<{ turn_id: string; state: string; duplicate: boolean }>(
-  `/api/v1/roles/${encodeURIComponent(roleId)}/messages`, body);
+export const sendMessage = (
+  roleId: string,
+  body: {
+    text: string;
+    idempotency_key: string;
+    mode: string;
+    execution_users?: string[];
+  },
+) =>
+  api.post<{ turn_id: string; state: string; duplicate: boolean }>(
+    `/api/v1/roles/${encodeURIComponent(roleId)}/messages`,
+    body,
+  );
 
-export const cancelTurn = (id: string) => api.post<unknown>(`/api/v1/turns/${encodeURIComponent(id)}/cancel`);
+export const cancelTurn = (id: string) =>
+  api.post<unknown>(`/api/v1/turns/${encodeURIComponent(id)}/cancel`);
 
 export const answerQuestion = (turnId: string, questionId: string, answer: unknown) =>
-  api.post<unknown>(`/api/v1/turns/${encodeURIComponent(turnId)}/questions/${encodeURIComponent(questionId)}/answer`, answer);
+  api.post<unknown>(
+    `/api/v1/turns/${encodeURIComponent(turnId)}/questions/${encodeURIComponent(questionId)}/answer`,
+    answer,
+  );
 
 export const approveTask = (taskId: string, reason?: string) =>
   api.post<unknown>(
@@ -636,7 +811,10 @@ export const rejectTask = (taskId: string, reason: string) =>
   api.post<unknown>(`/api/v1/tasks/${encodeURIComponent(taskId)}/reject`, { reason });
 
 export const answerAccountRequest = (turnId: string, requestId: string, body: unknown) =>
-  api.post<unknown>(`/api/v1/turns/${encodeURIComponent(turnId)}/account-requests/${encodeURIComponent(requestId)}/answer`, body);
+  api.post<unknown>(
+    `/api/v1/turns/${encodeURIComponent(turnId)}/account-requests/${encodeURIComponent(requestId)}/answer`,
+    body,
+  );
 
 export const unlockSensitiveHit = (hitId: string) =>
   api.post<unknown>(`/api/v1/sensitive-hits/${encodeURIComponent(hitId)}/unlock`);
@@ -666,7 +844,8 @@ export function modeLabel(modes: Mode[], modeId: string): string {
 /** List ids currently bound to a mode, resolved to list objects. */
 export function listsForMode(lists: NameList[], bindings: Bindings, modeId: string) {
   const bound = bindings[modeId];
-  const pick = (id: string | null | undefined) => (id ? lists.find((l) => l.id === id) ?? null : null);
+  const pick = (id: string | null | undefined) =>
+    id ? (lists.find((l) => l.id === id) ?? null) : null;
   return {
     readonly: pick(bound?.readonly_list),
     write: pick(bound?.write_list),

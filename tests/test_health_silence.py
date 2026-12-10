@@ -54,3 +54,19 @@ def test_ssh_assets_have_no_heartbeat_to_measure(client):
     view = _asset_with_presence(client, 'a4', last_seen=None, connection_type='ssh')
     assert view['silent_for'] is None
     assert view['health_state'] == 'unknown'
+
+
+def test_the_thresholds_the_page_states_are_the_ones_the_service_applies(client):
+    """The empty state says "90 秒提醒、300 秒失联". It must not be a copy.
+
+    Hard-coded numbers in the UI go stale the moment detection is retuned, and
+    they go stale silently -- the page keeps claiming a window that is no
+    longer in effect. So the service hands over its own constants.
+    """
+    from ai_ops import asset_lifecycle
+    view = _asset_with_presence(client, 'a5', last_seen=None)
+    assert view['offline_ttl_seconds'] == asset_lifecycle.ONLINE_TTL
+    assert view['offline_tiers_seconds'] == {
+        'reminder': asset_lifecycle.OFFLINE_REMIND_SECONDS,
+        'event': asset_lifecycle.OFFLINE_EVENT_SECONDS,
+    }

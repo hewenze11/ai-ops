@@ -17,6 +17,9 @@ CREATE TABLE IF NOT EXISTS controller_observations(
 """
 from . import heartbeat_telemetry
 from . import blackbox
+# Thresholds live with the offline detector; the page shows the same numbers the
+# service actually applies instead of copying 90/300 into the UI.
+from .asset_lifecycle import OFFLINE_EVENT_SECONDS, OFFLINE_REMIND_SECONDS, ONLINE_TTL
 SCHEMA += heartbeat_telemetry.SCHEMA
 SCHEMA += blackbox.SCHEMA
 RETENTION_SECONDS = 86400
@@ -66,7 +69,7 @@ def health_view(db, asset, app, now=None):
     now = time.time() if now is None else now
     aid, transport = asset['id'], asset['connection_type']
     presence = db.execute('SELECT * FROM agent_presence WHERE asset_id=?', (aid,)).fetchone()
-    online = bool(presence and now - presence['last_seen'] <= 30)
+    online = bool(presence and now - presence['last_seen'] <= ONLINE_TTL)
     state = 'healthy' if online else 'offline'
     source = 'agent_heartbeat'
     heartbeat = {'applicable': transport == 'agent', 'expected_interval_seconds': None,
@@ -122,7 +125,8 @@ def health_view(db, asset, app, now=None):
         silent_for = max(0.0, round(now - presence['last_seen'], 1))
     return {'asset_id': aid, 'connection_type': transport, 'online': online, 'health_state': state,
             'silent_for': silent_for,
-            'execution_state': state_code, 'state_history': history, 'offline_ttl_seconds': 30,
+            'offline_tiers_seconds': {'reminder': OFFLINE_REMIND_SECONDS, 'event': OFFLINE_EVENT_SECONDS},
+            'execution_state': state_code, 'state_history': history, 'offline_ttl_seconds': ONLINE_TTL,
             'observing_controller': scrubbing.redact_text(latest['controller']) if latest and latest['controller'] else None,
             'health_source': source, 'presence': dict(presence) if presence else None,
             'queue_state': queue, 'busy_by': busy_by, 'busy_task': busy_task, 'queued_tasks': queued,

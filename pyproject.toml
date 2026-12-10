@@ -7,7 +7,7 @@ name = "ai-ops-service"
 version = "0.1.0.dev6"
 description = "Lightweight operations control service — execution protocol preview"
 requires-python = ">=3.11"
-dependencies = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "croniter>=6,<7", "tzdata>=2025.1", "paramiko>=3.4,<5", "Pillow>=11,<13"]
+dependencies = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "croniter>=6,<7", "tzdata>=2025.1", "paramiko>=3.4,<5", "Pillow>=11,<13", "cryptography>=42"]
 
 [project.optional-dependencies]
 test = ["pytest>=8,<10", "httpx>=0.27,<1"]
@@ -19,6 +19,7 @@ ai-ops-restore = "ai_ops.backup_cli:restore_main"
 ai-ops-verify-backup = "ai_ops.backup_cli:verify_main"
 ai-ops-admin-token = "ai_ops.admin_cli:main"
 ai-ops-doctor = "ai_ops.doctor:main"
+ai-ops-tls = "ai_ops.tls:main"
 
 [tool.setuptools.packages.find]
 include = ["ai_ops*"]

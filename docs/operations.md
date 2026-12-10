@@ -110,3 +110,113 @@ Agent 以 root 运行才能切换到允许的普通账号时，单元**不能**�
 `GET /api/v1/doctor?model=true` 会真的向模型服务发一个最小请求（消耗少量 token），
 用于确认 Key/BaseURL 是否可用；默认不发。控制台里这一项在开关后面，且开启后要再点一次
 「重新检查」才生效——避免有人只是点着玩就花掉额度。
+
+## TLS：给 Agent 的证书不需要域名
+
+先分清两个方向，它们的答案不一样：
+
+| 谁连过来 | 需要什么 | 为什么 |
+|---|---|---|
+| **Agent / 联邦成员** | 私有 CA + 证书带 IP SAN | 两端都是我们的程序。自签 CA 加指纹固定比公共 CA 更强：公共 CA 只证明“域名归你”，证明不了“这台机器就是我登记的那台” |
+| **浏览器**（控制台） | 可信证书，即域名 + Let's Encrypt | 浏览器只信任内置公共 CA，而公共 CA 要验证域名所有权 |
+
+Agent 侧一直是 fail-closed 的：`_validate_endpoint` 只接受 `https://`（例外是显式的
+loopback 开发 HTTP）。所以在没有 TLS 入口之前，跨机器的 Agent 只能靠 SSH 隧道把远端
+控制面映射成本机 loopback——那是权宜之计，不是设计。
+
+### 1. 生成证书
+
+```bash
+ai-ops-tls init --host 8.140.32.209 --host controller.example.internal --dir /opt/ai-ops/tls
+```
+
+输出 `ca.key`/`ca.pem`（CA，`0600`）、`server.key`/`server.pem`/`fullchain.pem`（叶子证书，
+SAN 就是给的每个 `--host`，IP 和 DNS 都行），以及一行指纹：
+
+```
+AI_OPS_TLS_PIN=sha256/usa7qG687R3wBerWC1m9+YoyE5B57KrqEOxNlUKQp7M=
+```
+
+几条规矩：
+
+- **重复执行会拒绝覆盖**（`--force` 才改）。换 CA 会让所有 Agent 的指纹同时失效，
+  这必须是显式动作，不能是“安装脚本又跑了一遍”。
+- `ca.key` 不要留在控制面上，签完就该离线保存；控制面运行只需要 `server.*`。
+  要再签证书时把 `ca.key` 临时拿回来。
+- 私钥权限是 `0600`，且从第一个字节就是——不是先写再 chmod。
+- 证书里有 SKI/AKI。少了这两个扩展，OpenSSL 客户端会报
+  `Missing Authority Key Identifier`，看起来像“CA 不对”，实际是证书缺字段（本项目
+  第一版就踩了，被真实客户端当场打回）。
+
+### 2. 让控制面在 TLS 上监听
+
+控制面本身仍是 HTTP（只监听回环/容器网络），TLS 由前置反代终止。nginx 示例：
+
+```nginx
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name _;
+    ssl_certificate     /opt/ai-ops/tls/fullchain.pem;
+    ssl_certificate_key /opt/ai-ops/tls/server.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_tickets off;
+    location / {
+        proxy_pass http://127.0.0.1:18090;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_buffering off;          # 对话是流式返回
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+`fullchain.pem`（叶子 + CA）而不是 `server.pem`：否则客户端会报
+`unable to get local issuer certificate`。
+
+### 3. 让 Agent 信任它
+
+Agent 侧两个可选字段，二选一或都给（都给就同时校验链条与指纹）：
+
+```json
+{"controllers": [{
+  "name": "main",
+  "url": "https://8.140.32.209",
+  "token": "…",
+  "pin": "sha256/usa7qG687R3wBerWC1m9+YoyE5B57KrqEOxNlUKQp7M=",
+  "ca_file": "/etc/aiops-controller-ca.pem"
+}]}
+```
+
+- **只给 `pin`**：Agent 没有 CA 也能验——指纹本身就是信任锚。适合 Agent 分散在客户
+  网络、不想分发 CA 文件的场景。
+- **只给 `ca_file`**：标准链验证 + 主机名校验。`ca.pem` 可以随便分发，它不含私钥。
+- **两个都给**：链条与指纹都验。
+
+指纹校验发生在 `connect()` 里、**一个字节的请求发出之前**。顺序很重要：晚一步，
+bearer token 就已经送给冒充者了。`tests/test_tls_pin.py` 用一个真实 TLS 服务断言
+“指纹不对时服务端一个请求都没收到”。
+
+### 4. 浏览器
+
+浏览器要绿锁，必须域名 + 公共证书。两条可行路径：
+
+1. 有域名：`certbot --nginx -d ops.example.com`，或 Caddy 自动签发。
+2. 暂时没有域名：`sslip.io` 这类把 IP 编进域名的免费 DNS（`8-140-32-209.sslip.io`
+   直接解析到该 IP），再用 Let's Encrypt 签。实测证书能签、浏览器能信任，但域名归
+   第三方所有，只用于测试。
+
+不做上述任一步，用浏览器打开 `https://<ip>/` 会看到“不安全”——**这是预期的**：那张
+证书是给 Agent 用的，不是给浏览器背书用的。功能不受影响（页面照常工作）。
+
+### 5. 轮换
+
+- 换叶子证书、保留同一把私钥：**指纹不变**，Agent 不用动。
+- 换私钥或换 CA：所有 Agent 必须同时更新 `pin`/`ca_file`。先加第二把（新）再删旧的
+  属于后续工作；当前实现一次只认一个指纹。
+
+### 6. 已知未做
+
+- 控制面的 `doctor` 还不检查证书剩余有效期。
+- 证书与私钥不进备份包（`ai-ops-backup` 不打包 `/opt/ai-ops/tls`），重装要重新签，
+  或者自己备份 `ca.key`。

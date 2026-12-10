@@ -1,3 +1,6 @@
+/* Self-hosted so a page load never waits on fonts.googleapis.com. */
+@import "./fonts.css";
+
 @import "tailwindcss" source(none);
 @source "../src";
 @import "tw-animate-css";

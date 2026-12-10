@@ -415,6 +415,11 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
     mode_routes(app, transaction, audit, admin)
     from .governance_console import install_governance
     app.state.governance_console = install_governance(app)
+
+    # The same self-checks the CLI runs, reachable from the console: the people
+    # who need them are looking at a broken page, not at a shell.
+    from .doctor_api import install as install_doctor
+    install_doctor(app, path, admin)
     from .channels import install_channels
     install_channels(app, transaction, audit, admin, current_admin_token)
     from .alert_notify import install_alert_notify

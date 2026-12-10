@@ -1,6 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { getToken, setToken } from "../lib/api";
+import { setToken } from "../lib/api";
+import { useToken } from "../lib/use-token";
 import { readOverview, readRuntimeModel, type Overview } from "../lib/service";
 import { useService } from "../lib/use-service";
 import { ChatPanel } from "./ChatPanel";
@@ -64,11 +65,9 @@ function TokenGate() {
 }
 
 function ConnectionBadge() {
-  const [token, setTokenState] = useState(() => getToken());
-  useEffect(() => {
-    const timer = window.setInterval(() => setTokenState(getToken()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+  // Hydration-safe: see use-token.ts. Polling getToken() every second used to
+  // render a different badge than the prerendered shell on first paint.
+  const token = useToken();
 
   const overview = useService<Overview>(readOverview, [], { pollMs: 15000 });
   const runtime = useService(readRuntimeModel, [], { pollMs: 30000 });
@@ -105,11 +104,7 @@ export function ConsoleShell({ children }: { children: ReactNode }) {
   const container = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState<number | null>(null);
   const [hidden, setHidden] = useState(false);
-  const [token, setTokenState] = useState(() => getToken());
-  useEffect(() => {
-    const timer = window.setInterval(() => setTokenState(getToken()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+  const token = useToken();
 
   const resize = (x: number) => {
     const bounds = container.current?.getBoundingClientRect();

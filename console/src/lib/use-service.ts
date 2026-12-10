@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { getToken, subscribeToken } from "./api";
+import { getToken } from "./api";
+import { useToken } from "./use-token";
 import { errorText, isUnauthorized } from "./service";
 
 export type Loadable<T> =
@@ -17,17 +18,10 @@ export type Loadable<T> =
  */
 export function useService<T>(reader: () => Promise<T>, deps: unknown[] = [], options: { pollMs?: number } = {}) {
   const [state, setState] = useState<Loadable<T>>({ status: "idle" });
-  const [token, setTokenState] = useState(() => getToken());
+  const token = useToken();
   const readerRef = useRef(reader);
   readerRef.current = reader;
   const alive = useRef(true);
-
-  useEffect(() => {
-    const unsubscribe = subscribeToken(setTokenState);
-    return () => {
-      unsubscribe();
-    };
-  }, []);
 
   const reload = useCallback(async () => {
     if (!getToken()) {

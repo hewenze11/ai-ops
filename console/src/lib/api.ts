@@ -151,9 +151,11 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
 
   const text = await response.text();
   let parsed: unknown = undefined;
+  let isJson = false;
   if (text) {
     try {
       parsed = JSON.parse(text);
+      isJson = true;
     } catch {
       parsed = text;
     }
@@ -161,6 +163,19 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
 
   if (!response.ok) {
     throw new ApiError(kindOf(response.status), response.status, messageOf(response.status, parsed), parsed);
+  }
+  // A 200 whose body is an HTML page means the request never reached the
+  // service: a reverse proxy sent /api to the console's own index.html. Without
+  // this check the caller receives a string where it expects a list and dies
+  // with `e.data.filter is not a function` -- a stack trace that names neither
+  // the proxy nor the endpoint.
+  if (text && !isJson) {
+    throw new ApiError(
+      "server",
+      response.status,
+      `服务返回了非 JSON 响应（${path}）：可能是反向代理把 /api 转发到了前端页面`,
+      text.slice(0, 200),
+    );
   }
   return parsed as T;
 }

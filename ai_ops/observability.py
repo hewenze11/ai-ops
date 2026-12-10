@@ -113,7 +113,15 @@ def health_view(db, asset, app, now=None):
     state_code = latest['state'] if latest else None
     if state_code is not None and now - latest['received_at'] > 30:
         state_code = 4
+    # Silence measured by the server, not by the browser: the page must not
+    # compute "silent for 6 minutes" from a laptop clock that is five minutes
+    # off (doctor warns about clock skew precisely because it happens). None
+    # means "no heartbeat to measure", which is different from zero.
+    silent_for = None
+    if transport == 'agent' and presence is not None:
+        silent_for = max(0.0, round(now - presence['last_seen'], 1))
     return {'asset_id': aid, 'connection_type': transport, 'online': online, 'health_state': state,
+            'silent_for': silent_for,
             'execution_state': state_code, 'state_history': history, 'offline_ttl_seconds': 30,
             'observing_controller': scrubbing.redact_text(latest['controller']) if latest and latest['controller'] else None,
             'health_source': source, 'presence': dict(presence) if presence else None,

@@ -214,22 +214,23 @@ SNI（浏览器/客户端说的主机名）选 server 块。
   Let's Encrypt 的证书，浏览器绿锁。
 
 没有域名时的测试域名是 sslip.io：`8-140-32-209.sslip.io` 直接解析到 `8.140.32.209`，
-不用买域名。签发走 HTTP-01：在 80 上给这个主机名单独加一个 server 块，只开放
-`/.well-known/acme-challenge/` 的静态目录，不动占 80 的官网：
+不用买域名。
 
-```nginx
-server {
-    listen 80;
-    listen [::]:80;
-    server_name 8-140-32-209.sslip.io;
-    location /.well-known/acme-challenge/ { root /var/www/letsencrypt; }
-    location / { return 404; }
-}
-```
+**用 TLS-ALPN-01 验证，不要用 HTTP-01。** 境内服务器上未备案的域名走 80 端口会被
+网络边界重置：Let's Encrypt 的主验证节点能拿到 `200`，但多视角验证里的其他节点收到
+`Connection reset by peer`，certbot 的 `--webroot` 因此连续失败。改在 443 上用
+TLS-ALPN-01（经 SNI 分流出验证证书的握手，不再经过 80 的域名过滤）一次签发成功：
 
 ```bash
-certbot certonly --webroot -w /var/www/letsencrypt -d 8-140-32-209.sslip.io \
-  --register-unsafely-without-email --agree-tos
+# 安装：apt-get install -y socat；acme.sh 从 github.com/acmesh-official/acme.sh 取
+export ~/.acme.sh/acme.sh.env
+acme.sh --issue --alpn --tlsport 443 -d 8-140-32-209.sslip.io \
+  --server letsencrypt \
+  --pre-hook "systemctl stop nginx" --post-hook "systemctl start nginx"
+acme.sh --install-cert -d 8-140-32-209.sslip.io --ecc \
+  --key-file /etc/nginx/tls/sslip.key \
+  --fullchain-file /etc/nginx/tls/sslip.fullchain.pem \
+  --reloadcmd "nginx -t && systemctl reload nginx"
 ```
 
 443 上给浏览器的 server 块（与默认 443 块反代配置相同，只换证书）：
@@ -239,15 +240,17 @@ server {
     listen 443 ssl;
     http2 on;
     server_name 8-140-32-209.sslip.io;
-    ssl_certificate     /etc/letsencrypt/live/8-140-32-209.sslip.io/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/8-140-32-209.sslip.io/privkey.pem;
+    ssl_certificate     /etc/nginx/tls/sslip.fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/sslip.key;
     # ... 与默认 443 块相同的 location / ...
 }
 ```
 
-续期交给 certbot 自带的 systemd timer；在 `/etc/letsencrypt/renewal-hooks/deploy/`
-放一个 `nginx -t && systemctl reload nginx` 的脚本，续期后自动生效。`sslip.io` 的域名归
-第三方，只适合测试环境；有正式域名时换掉 `server_name` 与证书路径即可。
+续期：acme.sh 把 `--alpn`、`pre-hook`/`post-hook` 记在域名配置里，root 的 crontab
+加一行 `acme.sh --cron --home /root/.acme.sh`（每天凌晨跑，未到续期时间会直接跳过）。
+TLS-ALPN 验证需要 443 空出来，所以续期那一刻 nginx 会停约 10 秒。Let's Encrypt
+证书 90 天有效，acme.sh 按 ARI 建议窗口在到期前约 30 天自动续。`sslip.io` 的域名归第三方，只适合测试环境；有正式域名时
+换掉 `server_name` 与证书路径即可。
 
 不做这一步，用浏览器打开 `https://<ip>/` 会看到“不安全”——**这是预期的**：默认 443
 出的是给 Agent 的私有证书，不是给浏览器背书用的。功能不受影响（页面照常工作）。

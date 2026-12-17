@@ -296,3 +296,48 @@ def test_a_rejected_key_says_the_key_is_the_problem():
     assert doctor._classify_model_failure(ModelFailure("MODEL_TRANSPORT_OR_JSON_ERROR")).level == doctor.FAIL
 
 
+
+
+# --- TLS 证书有效期 ---------------------------------------------------------
+
+def _cert(tmp_path, days=400):
+    from ai_ops.tls import init
+    init(str(tmp_path / 'tls'), ['10.0.0.5'], days=days)
+    return tmp_path / 'tls' / 'server.pem'
+
+
+def test_a_certificate_with_time_left_is_ok(tmp_path):
+    report = doctor.check_certificate(str(_cert(tmp_path, days=400)))
+    assert report.level == doctor.OK
+    assert '到期' in report.message
+
+
+def test_a_certificate_expiring_within_a_month_is_a_warning(tmp_path):
+    report = doctor.check_certificate(str(_cert(tmp_path, days=20)))
+    assert report.level == doctor.WARN
+    assert 'ai-ops-tls renew' in report.hint
+
+
+def test_a_certificate_expiring_within_a_week_is_a_failure(tmp_path):
+    report = doctor.check_certificate(str(_cert(tmp_path, days=3)))
+    assert report.level == doctor.FAIL
+
+
+def test_an_expired_certificate_is_a_failure(tmp_path):
+    import datetime as dt
+    path = _cert(tmp_path, days=3)
+    future = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=10)
+    report = doctor.check_certificate(str(path), now=future)
+    assert report.level == doctor.FAIL
+    assert '已过期' in report.message
+
+
+def test_no_certificate_file_is_not_a_finding(tmp_path):
+    assert doctor.check_certificate(str(tmp_path / 'missing.pem')) is None
+
+
+def test_a_corrupt_certificate_file_is_reported_not_crashed(tmp_path):
+    path = tmp_path / 'server.pem'
+    path.write_text('not a certificate', encoding='utf-8')
+    report = doctor.check_certificate(str(path))
+    assert report.level == doctor.FAIL

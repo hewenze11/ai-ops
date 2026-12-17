@@ -123,3 +123,21 @@ def test_leaf_carries_key_identifiers(tmp_path):
     ca_ski = ca.extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value
     assert aki.key_identifier == ca_ski.digest
     assert ski.digest is not None
+
+
+def test_renew_keeps_the_pin_and_the_hosts(tmp_path):
+    """A renewal that changed the key would unpin every agent at once."""
+    from ai_ops.tls import renew
+    info = _init(tmp_path, ["8.140.32.209", "controller.internal"])
+    pin = (tmp_path / "tls" / "pin").read_text().strip()
+    renewed = renew(str(tmp_path / "tls"), days=400)
+    assert renewed["pin"] == pin == info["pin"]
+    assert renewed["hosts"] == ["8.140.32.209", "controller.internal"]
+    assert (tmp_path / "tls" / "pin").read_text().strip() == pin
+    assert pin_from_file(tmp_path / "tls" / "server.pem") == pin
+
+
+def test_renew_refuses_when_there_is_nothing_to_renew(tmp_path):
+    from ai_ops.tls import renew
+    with pytest.raises(FileNotFoundError):
+        renew(str(tmp_path / "tls"))

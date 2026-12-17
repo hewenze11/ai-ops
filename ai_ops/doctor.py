@@ -12,6 +12,7 @@ it is used by scripts, and a warning is not a reason to block a start.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import os
 import shutil
 import socket
@@ -25,6 +26,9 @@ OK, WARN, FAIL = 'ok', 'warn', 'fail'
 MIN_TOKEN_LENGTH = 32
 MIN_DISK_FREE = 1024 ** 3          # 1 GiB: below this SQLite and backups start failing
 WARN_DISK_FREE = 5 * 1024 ** 3
+DEFAULT_TLS_CERT = '/opt/ai-ops/tls/server.pem'
+CERT_WARN_DAYS = 30               # one month: enough time to renew without an outage
+CERT_FAIL_DAYS = 7
 
 
 class Report:
@@ -226,6 +230,41 @@ def check_python():
     return Report('Python 版本', OK, text)
 
 
+def check_certificate(path=None, now=None, warn_days=CERT_WARN_DAYS, fail_days=CERT_FAIL_DAYS):
+    """Expiry of the controller's leaf, before it expires.
+
+    An expired certificate does not degrade: on expiry day every pinned agent
+    refuses the connection at once. Nothing in the service notices ahead of
+    time, so the check has to happen here. Skips (returns None) when there is
+    no leaf at the path: a deployment terminating TLS with a public certificate
+    elsewhere has no file for us to read.
+    """
+    target = Path(path or DEFAULT_TLS_CERT)
+    if not target.exists():
+        return None
+    try:
+        from cryptography import x509
+        certificate = x509.load_pem_x509_certificate(target.read_bytes())
+        expires = certificate.not_valid_after_utc
+    except Exception as error:  # noqa: BLE001 - any parse failure is one finding
+        return Report('TLS 证书', FAIL, '读不了 %s：%s' % (target, type(error).__name__),
+                      '文件损坏或不是 PEM 证书；用 ai-ops-tls renew 重新签发')
+    moment = dt.datetime.now(dt.timezone.utc) if now is None else now
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=dt.timezone.utc)
+    left = (expires - moment).total_seconds() / 86400
+    date = expires.strftime('%Y-%m-%d')
+    renew_hint = ('执行 ai-ops-tls renew 重新签发叶子证书（保留 server.key，Agent 的指纹不变）；'
+                  '不要用 init --force，那会换 CA 让所有 Agent 同时拒连')
+    if left <= 0:
+        return Report('TLS 证书', FAIL, '已过期（到期 %s）' % date, renew_hint)
+    if left < fail_days:
+        return Report('TLS 证书', FAIL, '还有 %d 天到期（%s）' % (int(left), date), renew_hint)
+    if left < warn_days:
+        return Report('TLS 证书', WARN, '还有 %d 天到期（%s）' % (int(left), date), renew_hint)
+    return Report('TLS 证书', OK, '还有 %d 天到期（%s）' % (int(left), date))
+
+
 def check_agents(now=None, db_path=None, ttl=90):
     """Agent 在线与版本：AI 不动了最常见的原因，数据已经在库里。
 
@@ -352,7 +391,7 @@ def _run(argv):
 # --- assembling the report ---------------------------------------------------
 
 def collect(environ=None, db_path=None, host=None, port=None,
-            token_path=None, package_dir=None, check_model_flag=False):
+            token_path=None, package_dir=None, check_model_flag=False, tls_cert=None):
     environ = os.environ if environ is None else environ
     reports = [
         check_python(),
@@ -370,6 +409,8 @@ def collect(environ=None, db_path=None, host=None, port=None,
                      else environ.get('AI_OPS_DB', 'data/control.db')),
     ]
     extra = [check_token_env(environ),
+             check_certificate(tls_cert if tls_cert is not None
+                               else environ.get('AI_OPS_TLS_CERT', DEFAULT_TLS_CERT)),
              check_agent_versions(db_path=db_path if db_path is not None
                                   else environ.get('AI_OPS_DB', 'data/control.db')),
              check_model(environ.get('AI_OPS_MODEL_BASE_URL'),
@@ -399,11 +440,13 @@ def main(argv=None):
     parser.add_argument('--host', default=None, help='监听地址（默认取 AI_OPS_HOST）')
     parser.add_argument('--port', default=None, help='监听端口（默认取 AI_OPS_PORT）')
     parser.add_argument('--token-file', default=None, help='管理员令牌文件')
+    parser.add_argument('--tls-cert', default=None, help='TLS 叶子证书路径（默认 /opt/ai-ops/tls/server.pem）')
     parser.add_argument('--check-model', action='store_true',
                         help='额外发一个最小模型请求（会花少量 token，默认不跑）')
     args = parser.parse_args(argv)
     reports = collect(db_path=args.db, host=args.host, port=args.port,
-                      token_path=args.token_file, check_model_flag=args.check_model)
+                      token_path=args.token_file, check_model_flag=args.check_model,
+                      tls_cert=args.tls_cert)
     print('ai-ops doctor  %s' % time.strftime('%Y-%m-%d %H:%M:%S %z'))
     print('')
     for item in reports:

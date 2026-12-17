@@ -107,10 +107,13 @@ def create_authority(out: Path, days: int = CA_DAYS, common_name: str = "ai-ops 
     return key, cert
 
 
-def issue_server_cert(ca_key, ca_cert, hosts: list[str], out: Path, days: int = DEFAULT_DAYS):
+def issue_server_cert(ca_key, ca_cert, hosts: list[str], out: Path, days: int = DEFAULT_DAYS,
+                      key=None):
+    """Issue the leaf. Pass ``key`` to reuse one: the pin is over the public key,
+    so reusing it is what makes renewal invisible to every agent."""
     if not hosts:
         raise ValueError("at least one --host is required: agents connect by IP or name")
-    key = rsa.generate_private_key(public_exponent=65537, key_size=KEY_BITS)
+    key = key or rsa.generate_private_key(public_exponent=65537, key_size=KEY_BITS)
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, hosts[0])])
     now = dt.datetime.now(dt.timezone.utc)
     cert = (
@@ -204,10 +207,47 @@ def init(out_dir: str | os.PathLike, hosts: list[str], days: int = DEFAULT_DAYS,
     }
 
 
+def renew(out_dir: str | os.PathLike, days: int = DEFAULT_DAYS) -> dict:
+    """Reissue the leaf with the existing CA and the existing server key.
+
+    Keeping the key is the whole point: the pin is a hash of the public key, so
+    agents that were pinned before renewal keep working without a config change.
+    The hosts come from the current certificate -- renewal must not silently
+    narrow or widen what the leaf is valid for.
+    """
+    out = Path(out_dir)
+    required = ("ca.key", "ca.pem", "server.key", "server.pem")
+    missing = [name for name in required if not (out / name).exists()]
+    if missing:
+        raise FileNotFoundError(
+            "nothing to renew in %s: missing %s (run `ai-ops-tls init --host ...` first)"
+            % (out, ", ".join(missing)))
+    ca_key = serialization.load_pem_private_key((out / "ca.key").read_bytes(), password=None)
+    ca_cert = x509.load_pem_x509_certificate((out / "ca.pem").read_bytes())
+    key = serialization.load_pem_private_key((out / "server.key").read_bytes(), password=None)
+    current = x509.load_pem_x509_certificate((out / "server.pem").read_bytes())
+    names = current.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    hosts = [str(entry.value) for entry in names]
+    _, server = issue_server_cert(ca_key, ca_cert, hosts, out, days=days, key=key)
+    pin = spki_pin(server)
+    (out / "pin").write_text(pin + "\n", encoding="utf-8")
+    return {
+        "dir": str(out),
+        "hosts": hosts,
+        "pin": pin,
+        "ca": str(out / "ca.pem"),
+        "cert": str(out / "server.pem"),
+        "chain": str(out / "fullchain.pem"),
+        "key": str(out / "server.key"),
+        "not_after_days": days,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ai-ops-tls",
                                      description="create a private CA and a controller certificate")
-    parser.add_argument("init", nargs="?")
+    parser.add_argument("command", nargs="?", choices=("init", "renew"),
+                        help="init: new CA and leaf; renew: reissue the leaf with the same key")
     parser.add_argument("--host", action="append", default=[],
                         help="IP or DNS name the certificate must be valid for (repeatable)")
     parser.add_argument("--dir", default="/opt/ai-ops/tls")
@@ -220,8 +260,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.pin:
         print(pin_from_file(args.pin))
         return 0
-    if args.init != "init" and not args.host:
-        parser.error("nothing to do: pass `init --host <ip>` or `--pin <cert>`")
+    if args.command == "renew":
+        if args.host:
+            parser.error("renew keeps the hosts of the current certificate; --host is only for init")
+        try:
+            info = renew(args.dir, days=args.days)
+        except FileNotFoundError as problem:
+            print(str(problem), file=sys.stderr)
+            return 2
+        print("certificate : %s" % info["cert"])
+        print("chain       : %s" % info["chain"])
+        print("valid for   : %s on %s days (same key: pin unchanged)" % (
+            ", ".join(info["hosts"]), info["not_after_days"]))
+        print("pin         : %s" % info["pin"])
+        print("reload the reverse proxy so it serves the new leaf")
+        return 0
+    if args.command != "init" and not args.host:
+        parser.error("nothing to do: pass `init --host <ip>`, `renew`, or `--pin <cert>`")
     try:
         info = init(args.dir, args.host, days=args.days, ca_days=args.ca_days, force=args.force)
     except (FileExistsError, ValueError) as problem:

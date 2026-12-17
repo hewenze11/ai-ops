@@ -96,7 +96,8 @@ Agent 以 root 运行才能切换到允许的普通账号时，单元**不能**�
 - 接口：`GET /api/v1/doctor`（管理令牌；控制台「自检」页用的就是它）
 
 检查项：Python 版本、管理员令牌（存在/权限/长度/是否用环境变量传）、数据库完整性、
-磁盘空间、监听端口、时钟同步、免密 sudo、控制台静态资源、Agent 在线与版本。
+磁盘空间、监听端口、时钟同步、免密 sudo、控制台静态资源、Agent 在线与版本、
+TLS 叶子证书剩余有效期。
 每一项都对应一次真实故障，输出末尾是「怎么改」，不是堆栈。
 有失败时命令行退出码为 1，警告不影响退出码。
 
@@ -110,6 +111,10 @@ Agent 以 root 运行才能切换到允许的普通账号时，单元**不能**�
 `GET /api/v1/doctor?model=true` 会真的向模型服务发一个最小请求（消耗少量 token），
 用于确认 Key/BaseURL 是否可用；默认不发。控制台里这一项在开关后面，且开启后要再点一次
 「重新检查」才生效——避免有人只是点着玩就花掉额度。
+
+证书检查读的是叶子证书（路径取 `AI_OPS_TLS_CERT`，默认 `/opt/ai-ops/tls/server.pem`；
+文件不存在就跳过，不报错）。剩余 30 天内是警告，不足 7 天或已过期是失败——过期不是
+“性能下降”，而是到期当天所有固定了指纹的 Agent 同时拒连，所以必须在这之前报警。
 
 ## TLS：给 Agent 的证书不需要域名
 
@@ -197,26 +202,64 @@ Agent 侧两个可选字段，二选一或都给（都给就同时校验链条�
 bearer token 就已经送给冒充者了。`tests/test_tls_pin.py` 用一个真实 TLS 服务断言
 “指纹不对时服务端一个请求都没收到”。
 
-### 4. 浏览器
+### 4. 浏览器：同一个 443 上按 SNI 分两张证书
 
-浏览器要绿锁，必须域名 + 公共证书。两条可行路径：
+浏览器只信任公共 CA，而给 Agent 的证书是私有 CA 签的。两者不需要争 443：nginx 按
+SNI（浏览器/客户端说的主机名）选 server 块。
 
-1. 有域名：`certbot --nginx -d ops.example.com`，或 Caddy 自动签发。
-2. 暂时没有域名：`sslip.io` 这类把 IP 编进域名的免费 DNS（`8-140-32-209.sslip.io`
-   直接解析到该 IP），再用 Let's Encrypt 签。实测证书能签、浏览器能信任，但域名归
-   第三方所有，只用于测试。
+- **不带 SNI**（Agent 连 `https://8.140.32.209`，直连 IP）：命中默认 server 块
+  （`listen 443 ssl default_server`），出私有 CA 的 `fullchain.pem`，Agent 的指纹固定
+  完全不受影响。
+- **带 SNI**（浏览器开 `https://8-140-32-209.sslip.io`）：命中单独的 server 块，出
+  Let's Encrypt 的证书，浏览器绿锁。
 
-不做上述任一步，用浏览器打开 `https://<ip>/` 会看到“不安全”——**这是预期的**：那张
-证书是给 Agent 用的，不是给浏览器背书用的。功能不受影响（页面照常工作）。
+没有域名时的测试域名是 sslip.io：`8-140-32-209.sslip.io` 直接解析到 `8.140.32.209`，
+不用买域名。签发走 HTTP-01：在 80 上给这个主机名单独加一个 server 块，只开放
+`/.well-known/acme-challenge/` 的静态目录，不动占 80 的官网：
+
+```nginx
+server {
+    listen 80;
+    listen [::]:80;
+    server_name 8-140-32-209.sslip.io;
+    location /.well-known/acme-challenge/ { root /var/www/letsencrypt; }
+    location / { return 404; }
+}
+```
+
+```bash
+certbot certonly --webroot -w /var/www/letsencrypt -d 8-140-32-209.sslip.io \
+  --register-unsafely-without-email --agree-tos
+```
+
+443 上给浏览器的 server 块（与默认 443 块反代配置相同，只换证书）：
+
+```nginx
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name 8-140-32-209.sslip.io;
+    ssl_certificate     /etc/letsencrypt/live/8-140-32-209.sslip.io/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/8-140-32-209.sslip.io/privkey.pem;
+    # ... 与默认 443 块相同的 location / ...
+}
+```
+
+续期交给 certbot 自带的 systemd timer；在 `/etc/letsencrypt/renewal-hooks/deploy/`
+放一个 `nginx -t && systemctl reload nginx` 的脚本，续期后自动生效。`sslip.io` 的域名归
+第三方，只适合测试环境；有正式域名时换掉 `server_name` 与证书路径即可。
+
+不做这一步，用浏览器打开 `https://<ip>/` 会看到“不安全”——**这是预期的**：默认 443
+出的是给 Agent 的私有证书，不是给浏览器背书用的。功能不受影响（页面照常工作）。
 
 ### 5. 轮换
 
-- 换叶子证书、保留同一把私钥：**指纹不变**，Agent 不用动。
+- 换叶子证书、保留同一把私钥：`ai-ops-tls renew --dir /opt/ai-ops/tls`。**指纹不变**，
+  Agent 不用动；重签后 reload 反代。
 - 换私钥或换 CA：所有 Agent 必须同时更新 `pin`/`ca_file`。先加第二把（新）再删旧的
   属于后续工作；当前实现一次只认一个指纹。
 
 ### 6. 已知未做
 
-- 控制面的 `doctor` 还不检查证书剩余有效期。
 - 证书与私钥不进备份包（`ai-ops-backup` 不打包 `/opt/ai-ops/tls`），重装要重新签，
   或者自己备份 `ca.key`。

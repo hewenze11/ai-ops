@@ -1,0 +1,1 @@
+import{cn as e}from"./CodeBlock-BiPSiLuC.js";import{n as t}from"./RunDetail-Bdeds4gd.js";import{t as n}from"./runs._id-D0MHu6Kf.js";var r=e();function i(){let{id:e}=n.useParams();return(0,r.jsx)(t,{id:e})}export{i as component};

@@ -16,7 +16,7 @@ vi.mock("@tanstack/react-router", async () => {
   };
 });
 
-import { RunDetail } from "@/routes/runs.$id";
+import { RunDetail } from "@/components/RunDetail";
 import type { RunTaskDetail } from "@/lib/service";
 
 afterEach(() => cleanup());

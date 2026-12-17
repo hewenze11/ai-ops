@@ -85,6 +85,20 @@ export type Health = {
   offline_tiers_seconds?: { reminder: number; event: number };
 };
 
+/**
+ * One vocabulary for machine kinds, shared by /machines and /machines/$id so a
+ * host is never called one thing in the list and another in its detail.
+ */
+export const connectionTypeLabels: Record<string, string> = {
+  ssh: "SSH 宿主机",
+  agent: "执行器",
+  local: "本机环境",
+};
+
+export function connectionTypeLabel(type: string): string {
+  return connectionTypeLabels[type] ?? type;
+}
+
 /** SSH connectors are dialled on demand and never send heartbeats. */
 export function isOnDemandSsh(health: Health | null | undefined, connectionType?: string): boolean {
   return (
@@ -366,8 +380,12 @@ export const readMode = (id: string) => api.get<Mode>(`/api/v1/modes/${encodeURI
 export const readNameLists = () => api.get<NameList[]>("/api/v1/name-lists");
 export const readBindings = () => api.get<Bindings>("/api/v1/name-list-bindings");
 export const readAssets = () => api.get<Asset[]>("/api/v1/assets");
+/** Live and archived assets together: name lookups in logs and the archived section of /machines. */
+export const readAllAssets = () => api.get<Asset[]>("/api/v1/assets", { include_retired: true });
 export const readAsset = (id: string) => api.get<Asset>(`/api/v1/assets/${encodeURIComponent(id)}`);
 export const readRoles = () => api.get<Role[]>("/api/v1/roles");
+/** Live and archived roles together, so the chat sidebar can list what was archived. */
+export const readAllRoles = () => api.get<Role[]>("/api/v1/roles", { include_retired: true });
 export const readRole = (id: string) => api.get<Role>(`/api/v1/roles/${encodeURIComponent(id)}`);
 export const readRoleModel = (id: string) =>
   api.get<RoleModel>(`/api/v1/roles/${encodeURIComponent(id)}/model`);
@@ -421,6 +439,59 @@ export const updateRole = (id: string, body: { name?: string; prompt?: string })
 
 export const retireRole = (id: string) =>
   api.del<unknown>(`/api/v1/roles/${encodeURIComponent(id)}`);
+
+/**
+ * One machine's lifecycle record. `retire` is null for an asset that was never
+ * archived; the service keeps the note and actor of the last archive there.
+ */
+export type AssetLifecycle = {
+  asset_id: string;
+  retired: boolean;
+  retired_at: number | null;
+  retire: {
+    asset_id: string;
+    retired_at: number | null;
+    retired_by: string | null;
+    retire_note: string | null;
+    purge_after: number | null;
+  } | null;
+  offline_events: {
+    id: string;
+    asset_id: string;
+    silent_for: number;
+    last_seen: number | null;
+    emitted_at: number;
+    delivered: number;
+    tier: string;
+  }[];
+};
+
+export const readAssetLifecycle = (id: string) =>
+  api.get<AssetLifecycle>(`/api/v1/assets/${encodeURIComponent(id)}/lifecycle`);
+
+/** Archive a machine: hidden from the inventory, every historical fact kept, undoable. */
+export const retireAsset = (id: string, note = "") =>
+  api.post<{ asset_id: string; retired: boolean; history_retained: boolean }>(
+    `/api/v1/assets/${encodeURIComponent(id)}/retire`,
+    { note },
+  );
+
+/** Undo an archive. 409 when the asset is not retired. */
+export const unretireAsset = (id: string) =>
+  api.post<{ asset_id: string; retired: boolean }>(
+    `/api/v1/assets/${encodeURIComponent(id)}/unretire`,
+  );
+
+/**
+ * Permanently delete a machine and its dependent rows. The service requires
+ * `confirm_asset_id` to echo the path id, and refuses with 409 while the asset
+ * still has unresolved executions.
+ */
+export const purgeAsset = (id: string, confirmAssetId: string) =>
+  api.post<{ asset_id: string; purged: boolean; counts: Record<string, number> }>(
+    `/api/v1/assets/${encodeURIComponent(id)}/purge`,
+    { confirm_asset_id: confirmAssetId },
+  );
 
 export const saveRoleModel = (
   id: string,

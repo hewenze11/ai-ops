@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Plus, X, Loader2 } from "lucide-react";
+import { Plus, X, Loader2, Archive } from "lucide-react";
 import { ChatComposer } from "@/components/ChatComposer";
 import { Button } from "@/components/ui/button";
 import { field } from "@/components/ConsoleShell";
 import { Notice } from "@/components/Resource";
+import { DangerConfirm } from "@/components/DangerConfirm";
 import {
   AccountCardView,
   ApprovalCardView,
@@ -23,8 +24,9 @@ import {
   readDocuments,
   readInbox,
   readModes,
+  readAllRoles,
   readRoleModel,
-  readRoles,
+  retireRole,
   readTurn,
   readTurns,
   saveRoleModel,
@@ -137,6 +139,56 @@ type Draft = { id: string; name: string; prompt: string; model: string; baseUrl:
 const emptyDraft: Draft = { id: "", name: "", prompt: "", model: "", baseUrl: "", apiKey: "", enabled: true };
 
 /**
+ * Archiving a role is not deletion: the service keeps conversations, turns and
+ * audit rows, and refuses (409) while anything still depends on the role. That
+ * refusal is shown verbatim so the operator knows exactly what to detach first.
+ */
+export function ArchiveRoleDialog({
+  role,
+  onClose,
+  onArchived,
+}: {
+  role: Pick<Role, "id" | "name">;
+  onClose: () => void;
+  onArchived: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  const confirm = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      await retireRole(role.id);
+      onArchived();
+      onClose();
+    } catch (problem) {
+      setError(errorText(problem));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <DangerConfirm
+      title={`归档角色「${role.name}」？`}
+      description="归档后该角色不再出现在角色切换列表里，也不能再接收新消息、新任务或渠道消息；历史对话、轮次和审计记录全部保留。"
+      consequences={[
+        "保留：历史对话与轮次、审计记录，仍可在日志里按角色查到",
+        "隐藏：角色列表不再显示，不能再发送新消息或新建任务",
+        "归档条件：没有未结束的轮次、没有绑定的渠道身份、没有启用中的定制任务引用它，否则服务会拒绝并说明缺哪一项",
+      ]}
+      confirmLabel="归档角色"
+      busyLabel="归档中…"
+      busy={busy}
+      error={error}
+      onCancel={onClose}
+      onConfirm={() => void confirm()}
+    />
+  );
+}
+
+/**
  * Every role talks to its own provider. There is no "inherit the deployment
  * key" path in this dialog: a new role must bring base_url, model and api_key;
  * editing an existing role may leave the key empty, which keeps THAT role's
@@ -153,6 +205,7 @@ export function RoleDialog({ draft, editing, existing, onClose, onSaved }: {
   const [value, setValue] = useState<Draft>(draft);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [archiveOpen, setArchiveOpen] = useState(false);
   // Read the edited role's own model config, not whichever role is active in
   // the chat: the avatar button can open any role.
   const current = useService<RoleModel | null>(
@@ -295,18 +348,35 @@ export function RoleDialog({ draft, editing, existing, onClose, onSaved }: {
             </div>
           </div>
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-          <div className="flex justify-end gap-2">
+          <div className="flex flex-wrap justify-end gap-2">
+            {editing && (
+              <Button
+                variant="outline"
+                className="mr-auto border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                onClick={() => setArchiveOpen(true)}
+              >
+                <Archive />
+                归档角色…
+              </Button>
+            )}
             <Button variant="outline" onClick={onClose}>取消</Button>
             <Button onClick={save} disabled={busy}>{busy ? "保存中…" : editing ? "保存配置" : "创建角色"}</Button>
           </div>
         </div>
       </section>
+      {archiveOpen && (
+        <ArchiveRoleDialog
+          role={{ id: draft.id, name: value.name.trim() || draft.name || draft.id }}
+          onClose={() => setArchiveOpen(false)}
+          onArchived={onSaved}
+        />
+      )}
     </div>
   );
 }
 
 export function ChatPanel() {
-  const roles = useService<Role[]>(readRoles, [], { pollMs: 20000 });
+  const roles = useService<Role[]>(readAllRoles, [], { pollMs: 20000 });
   const modes = useService<Mode[]>(readModes);
   const documents = useService<Document[]>(readDocuments);
 
@@ -314,11 +384,14 @@ export function ChatPanel() {
   const [modeId, setModeId] = useState("");
   const [input, setInput] = useState("");
   const [dialog, setDialog] = useState<{ draft: Draft; editing: boolean } | null>(null);
+  const [archiving, setArchiving] = useState<Role | null>(null);
   const [sendError, setSendError] = useState("");
   const [sending, setSending] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
 
-  const roleList = roles.status === "ready" ? roles.data.filter((role) => !role.retired_at) : [];
+  const allRoles = roles.status === "ready" ? roles.data : [];
+  const roleList = allRoles.filter((role) => !role.retired_at);
+  const archivedRoles = allRoles.filter((role) => role.retired_at);
 
   // Default selection follows the data: first live role, first mode.
   useEffect(() => {
@@ -502,9 +575,19 @@ export function ChatPanel() {
         <RoleDialog
           draft={dialog.draft}
           editing={dialog.editing}
-          existing={roleList}
+          existing={allRoles}
           onClose={() => setDialog(null)}
           onSaved={() => {
+            void roles.reload();
+            void model.reload();
+          }}
+        />
+      )}
+      {archiving && (
+        <ArchiveRoleDialog
+          role={archiving}
+          onClose={() => setArchiving(null)}
+          onArchived={() => {
             void roles.reload();
             void model.reload();
           }}
@@ -534,10 +617,39 @@ export function ChatPanel() {
                   {cards.perRole[role.id]}
                 </span>
               )}
+              <button
+                type="button"
+                aria-label={`归档角色 ${role.name}`}
+                title="归档角色（历史保留，可再查）"
+                onClick={() => setArchiving(role)}
+                className="grid size-6 shrink-0 cursor-pointer place-items-center rounded text-muted-foreground/50 hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              >
+                <Archive className="size-3.5" aria-hidden />
+              </button>
             </div>
           ))}
           {roles.status === "ready" && roleList.length === 0 && (
             <p className="px-2 py-2 text-xs text-muted-foreground">还没有角色，点上方 + 创建。</p>
+          )}
+          {archivedRoles.length > 0 && (
+            <div className="mt-3 border-t px-1 pt-2">
+              <div className="mb-1 px-1 text-[11px] font-medium text-muted-foreground">
+                已归档 · {archivedRoles.length}
+                <span className="ml-1 font-normal">历史保留</span>
+              </div>
+              <ul className="space-y-0.5">
+                {archivedRoles.map((role) => (
+                  <li
+                    key={role.id}
+                    title={`${role.name}（${role.id}）已归档，不能再接收新消息`}
+                    className="flex items-center gap-1.5 px-1 py-0.5 text-[11px] text-muted-foreground"
+                  >
+                    <Archive className="size-3 shrink-0" aria-hidden />
+                    <span className="truncate">{role.name}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
           )}
         </div>
       </aside>

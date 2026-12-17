@@ -1,8 +1,10 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useState } from "react";
+import { Archive, Trash2 } from "lucide-react";
 import { PageFrame, field } from "@/components/ConsoleShell";
 import { BlackBox } from "@/components/BlackBox";
 import { OfflineRecord } from "@/components/OfflineRecord";
+import { PurgeAssetDialog, RetireAssetDialog } from "@/components/AssetDialogs";
 import { formatSilence } from "@/lib/offline";
 import { Button } from "@/components/ui/button";
 import { Notice } from "@/components/Resource";
@@ -10,17 +12,22 @@ import { useNow, useService } from "@/lib/use-service";
 import { api } from "@/lib/api";
 import {
   checkAssetSsh,
+  connectionTypeLabel,
   credentialKindLabels,
   credentialRouteId,
   errorText,
   executionText,
+  formatTime,
   healthText,
   isOnDemandSsh,
   neverReportedHeartbeat,
   readAsset,
   readAssetConnection,
   readAssetCredentials,
+  readAssetLifecycle,
   relativeTime,
+  unretireAsset,
+  type Asset,
 } from "@/lib/service";
 
 export const Route = createFileRoute("/machines/$id")({
@@ -40,6 +47,16 @@ export const Route = createFileRoute("/machines/$id")({
 function MachinePage() {
   const { id } = Route.useParams();
   const asset = useService(() => readAsset(id), [id], { pollMs: 10000 });
+  const [purged, setPurged] = useState(false);
+  if (purged) {
+    return (
+      <PageFrame title="机器已彻底删除" desc={`资产 ${id} 及其关联数据已从服务中永久删除。`}>
+        <Link to="/machines" className="text-primary hover:underline">
+          返回机器
+        </Link>
+      </PageFrame>
+    );
+  }
   if (asset.status === "error") {
     return (
       <PageFrame title="机器不存在" desc={asset.message}>
@@ -66,7 +83,7 @@ function MachinePage() {
   return (
     <PageFrame
       title={data.name || data.id}
-      desc={`资产 ID · ${data.id}`}
+      desc={`${data.retired_at ? "已归档 · " : ""}资产 ID · ${data.id}`}
       action={
         <Link to="/machines" className="text-sm text-primary hover:underline">
           返回机器
@@ -79,7 +96,12 @@ function MachinePage() {
           <dl className="grid gap-2 text-sm">
             <div className="flex justify-between gap-4">
               <dt className="text-muted-foreground">连接类型</dt>
-              <dd className="font-mono">{data.connection_type}</dd>
+              <dd>
+                {connectionTypeLabel(data.connection_type)}
+                <span className="ml-1.5 font-mono text-xs text-muted-foreground">
+                  {data.connection_type}
+                </span>
+              </dd>
             </div>
             {onDemand ? (
               <>
@@ -142,7 +164,7 @@ function MachinePage() {
               </>
             )}
             <div className="flex justify-between gap-4">
-              <dt className="text-muted-foreground">允许账号</dt>
+              <dt className="text-muted-foreground">服务器用户账号</dt>
               <dd className="font-mono text-xs">{data.allowed_users.join(", ") || "—"}</dd>
             </div>
             <div className="flex justify-between gap-4">
@@ -171,8 +193,139 @@ function MachinePage() {
         <ConnectionPanel assetId={data.id} />
         <LoginCredentials assetId={data.id} />
         {data.connection_type === "agent" ? <BlackBox assetId={data.id} /> : null}
+        <AssetLifecyclePanel
+          asset={data}
+          onChanged={() => void asset.reload()}
+          onPurged={() => setPurged(true)}
+        />
       </div>
     </PageFrame>
+  );
+}
+
+/**
+ * Lifecycle card: archive (hide, keep history, undoable) vs. purge (permanent).
+ * The list page opens the same dialogs, so both entry points behave alike.
+ */
+function AssetLifecyclePanel({
+  asset,
+  onChanged,
+  onPurged,
+}: {
+  asset: Asset;
+  onChanged: () => void;
+  onPurged: () => void;
+}) {
+  const lifecycle = useService(() => readAssetLifecycle(asset.id), [asset.id]);
+  const [dialog, setDialog] = useState<"retire" | "purge" | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const retired = asset.retired_at !== null;
+  const info = lifecycle.status === "ready" ? lifecycle.data.retire : null;
+
+  const restore = async () => {
+    setRestoring(true);
+    setError("");
+    setNotice("");
+    try {
+      await unretireAsset(asset.id);
+      setNotice("已恢复：这台机器重新出现在机器列表里");
+      onChanged();
+    } catch (problem) {
+      setError(errorText(problem));
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  return (
+    <section className="rounded-md border bg-card p-4 xl:col-span-2" aria-label="机器生命周期">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h2 className="mb-1.5 font-medium">生命周期</h2>
+          <p className="text-sm">
+            {retired ? (
+              <span className="text-warning">● 已归档</span>
+            ) : (
+              <span className="text-success">● 在用</span>
+            )}
+            {retired && asset.retired_at ? (
+              <span className="ml-2 text-xs text-muted-foreground">
+                归档于 {formatTime(asset.retired_at)}
+              </span>
+            ) : null}
+            {retired && info?.retire_note ? (
+              <span className="ml-2 text-xs text-muted-foreground">· 说明：{info.retire_note}</span>
+            ) : null}
+          </p>
+          <p className="mt-1 max-w-2xl text-xs leading-5 text-muted-foreground">
+            {retired
+              ? "已归档的机器会从机器列表、日志筛选与新建执行的目标里隐藏；历史记录全部保留，可以恢复，也可以彻底删除。"
+              : "归档会从列表隐藏这台机器，但保留全部执行、日志与审计历史，之后可以恢复；彻底删除会永久移除它和关联数据，不可恢复。"}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {retired ? (
+            <>
+              <Button size="sm" variant="outline" disabled={restoring} onClick={() => void restore()}>
+                {restoring ? "恢复中…" : "恢复机器"}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="border-destructive/50 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                onClick={() => setDialog("purge")}
+              >
+                <Trash2 />
+                彻底删除…
+              </Button>
+            </>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              className="border-destructive/50 text-destructive hover:bg-destructive/10 hover:text-destructive"
+              onClick={() => setDialog("retire")}
+            >
+              <Archive />
+              归档机器…
+            </Button>
+          )}
+        </div>
+      </div>
+      {error && (
+        <p role="alert" className="mt-2 text-xs text-destructive">
+          {error}
+        </p>
+      )}
+      {notice && (
+        <p role="status" className="mt-2 text-xs text-success">
+          {notice}
+        </p>
+      )}
+      {dialog === "retire" && (
+        <RetireAssetDialog
+          asset={asset}
+          onClose={() => setDialog(null)}
+          onDone={() => {
+            setDialog(null);
+            setNotice("已归档：机器已从列表隐藏，历史记录保留");
+            onChanged();
+          }}
+        />
+      )}
+      {dialog === "purge" && (
+        <PurgeAssetDialog
+          asset={asset}
+          onClose={() => setDialog(null)}
+          onDone={() => {
+            setDialog(null);
+            onPurged();
+          }}
+        />
+      )}
+    </section>
   );
 }
 
@@ -347,9 +500,12 @@ function ConnectionPanel({ assetId }: { assetId: string }) {
           <div className="flex justify-between gap-4">
             <dt className="text-muted-foreground">类型</dt>
             <dd className="font-mono">
-              {connection.data.connection_type === "local"
-                ? "local（主服务宿主机）"
-                : connection.data.connection_type}
+              {connectionTypeLabel(connection.data.connection_type)}
+              {connection.data.connection_type === "local" ? (
+                <span className="ml-1.5 font-sans text-xs text-muted-foreground">
+                  控制台服务自己运行的环境
+                </span>
+              ) : null}
             </dd>
           </div>
           {connection.data.ssh_host && (

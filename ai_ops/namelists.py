@@ -169,6 +169,30 @@ def rule_actions(db, list_id, action_hosts=None):
     return allowed, hosts
 
 
+def permits(db, list_id, action, tags=()):
+    """Whether one rule in a list permits ``action`` on a host with ``tags``.
+
+    A rule with no host scope applies everywhere. A rule with a scope applies
+    only when the host carries at least one of its tags. A list may hold both
+    an unscoped rule and a narrower one for the same action: the unscoped rule
+    still wins, which ``rule_actions`` could not express because it only kept
+    the merged scopes.
+    """
+    if not list_id:
+        return False
+    have = set(tags or ())
+    for row in db.execute('SELECT action,hosts FROM name_list_rules WHERE list_id=?', (list_id,)):
+        if row[0] != action:
+            continue
+        try:
+            scope = json.loads(row[1] or '[]')
+        except (TypeError, ValueError):
+            scope = []
+        if not scope or have & set(scope):
+            return True
+    return False
+
+
 def tags_for(db, asset_id):
     return sorted(r['tag'] for r in db.execute('SELECT tag FROM host_tags WHERE asset_id=?', (asset_id,)))
 

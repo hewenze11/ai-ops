@@ -114,9 +114,10 @@ def test_web_search_tool_spec_exposed_only_when_provider_configured():
     from ai_ops.turns import tool_spec, READONLY_TOOLS
     # Read tools are part of every mode now, so they are the baseline this test
     # adds to rather than a list it can repeat literally.
-    read_channel = ['read_file', 'list_dir', 'file_stat', 'disk_usage', 'memory_info',
-                    'process_list', 'service_status', 'journal_logs', 'k8s_get', 'k8s_logs']
-    assert list(READONLY_TOOLS) == read_channel
+    read_channel = list(READONLY_TOOLS)
+    assert read_channel == ['read_file', 'list_dir', 'file_stat', 'disk_usage', 'memory_info',
+                            'process_list', 'service_status', 'journal_logs', 'k8s_get', 'k8s_logs',
+                            'listening_ports', 'network_info', 'systemd_overview']
     base = ['ask_user', 'read_asset_memory'] + read_channel + ['read_many']
     # request_execution_account is offered whenever the mode can write at all,
     # independent of whether an account is already granted.

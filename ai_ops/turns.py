@@ -317,7 +317,8 @@ PROPOSE_CHANGE_SPEC = {'type': 'function', 'function': {'name': 'propose_change'
 # closed set: the model picks a tool and structured parameters, and never sees
 # a free-form command string. Shared with the Agent's independent check.
 READONLY_TOOLS = ('read_file', 'list_dir', 'file_stat', 'disk_usage', 'memory_info',
-                  'process_list', 'service_status', 'journal_logs', 'k8s_get', 'k8s_logs')
+                  'process_list', 'service_status', 'journal_logs', 'k8s_get', 'k8s_logs',
+                  'listening_ports', 'network_info', 'systemd_overview')
 
 from .readonly_tools import ReadonlyRejected  # noqa: E402  (named in except below)
 
@@ -328,33 +329,104 @@ READ_MANY = 'read_many'
 # approvals and audit rows, deliver N scattered blobs the model must stitch, and
 # leave "the turn's authority" undefined. The model chooses what to read and
 # where; the control plane alone decides how many run at once.
-READ_MANY_SPEC = {
-    'type': 'function',
-    'function': {
-        'name': READ_MANY,
-        'description': (
-            'Read the same thing from many hosts and get one aligned answer. '
-            'Use this instead of calling a read tool once per host when you are '
-            'diagnosing something that affects several machines. Hosts are grouped '
-            'by outcome: "unreachable" and "timeout" mean the data was NOT read, '
-            'so do not treat those as evidence about the service.'),
-        'parameters': {
-            'type': 'object',
-            'properties': {
-                'tool': {'type': 'string', 'enum': list(READONLY_TOOLS),
-                         'description': 'Which read to run on every host.'},
-                'params': {'type': 'object',
-                           'description': 'Parameters for that tool, same as its own call.'},
-                'asset_ids': {'type': 'array', 'items': {'type': 'string'},
-                              'maxItems': 50,
-                              'description': 'Hosts to read. At most 50 per call; split '
-                                             'larger jobs instead of truncating silently.'},
-                'run_as': {'type': 'string', 'description': 'Account to use on every host.'},
+def read_many_spec(allowed_tools=None):
+    tools = list(allowed_tools if allowed_tools is not None else READONLY_TOOLS)
+    return {
+        'type': 'function',
+        'function': {
+            'name': READ_MANY,
+            'description': (
+                'Read the same thing from many hosts and get one aligned answer. '
+                'Use this instead of calling a read tool once per host when you are '
+                'diagnosing something that affects several machines. Hosts are grouped '
+                'by outcome: "unreachable" and "timeout" mean the data was NOT read, '
+                'so do not treat those as evidence about the service.'),
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'tool': {'type': 'string', 'enum': tools,
+                             'description': 'Which read to run on every host.'},
+                    'params': {'type': 'object',
+                               'description': 'Parameters for that tool, same as its own call.'},
+                    'asset_ids': {'type': 'array', 'items': {'type': 'string'},
+                                  'maxItems': 50,
+                                  'description': 'Hosts to read. At most 50 per call; split '
+                                                 'larger jobs instead of truncating silently.'},
+                    'run_as': {'type': 'string', 'description': 'Account to use on every host.'},
+                },
+                'required': ['tool', 'params', 'asset_ids', 'run_as'],
             },
-            'required': ['tool', 'params', 'asset_ids', 'run_as'],
         },
-    },
-}
+    }
+
+
+READ_MANY_SPEC = read_many_spec()
+
+
+def _bound_list_id(db, turn, kind):
+    """The frozen list id a turn uses for ``kind``, falling back to the seeded
+    platform default only when the turn predates the column or has no value.
+
+    A missing list must never mean "allow everything": the same rule the write
+    path uses (docs §44.3).
+    """
+    try:
+        value = turn['%s_list' % kind]
+    except (KeyError, IndexError, TypeError):
+        value = None
+    if value:
+        return value
+    if not _table_exists(db, 'platform_defaults'):
+        return None
+    row = db.execute("SELECT list_id FROM platform_defaults WHERE name='lists'").fetchone()
+    if row is None:
+        return None
+    try:
+        return (json.loads(row['list_id']) or {}).get(kind)
+    except (TypeError, ValueError):
+        return None
+
+
+def readonly_offered_tools(db, turn):
+    """Read tools that may be advertised to the model for this turn.
+
+    Host-scoped rules still advertise the tool (the scope is decided per asset
+    at call time), but a rule absent from the bound read list, or an unscoped
+    deny rule, removes it from the menu entirely.
+    """
+    list_id = _bound_list_id(db, turn, 'readonly')
+    if not list_id:
+        return set(READONLY_TOOLS)
+    present = {row[0] for row in db.execute(
+        'SELECT DISTINCT action FROM name_list_rules WHERE list_id=?', (list_id,))}
+    allowed = present & set(READONLY_TOOLS)
+    deny_id = _bound_list_id(db, turn, 'deny')
+    if deny_id:
+        for row in db.execute('SELECT action,hosts FROM name_list_rules WHERE list_id=?', (deny_id,)):
+            if row[0] in allowed and not json.loads(row[1] or '[]'):
+                allowed.discard(row[0])
+    return allowed
+
+
+def readonly_tool_permitted(db, turn, tool, asset_id):
+    """Per-call read authorization: frozen read list + deny list + host tags.
+
+    This is the runtime half of the read name list. Before it, the lists were
+    recorded on every turn and consulted for writes only, so a narrowed or
+    deny-listed read tool stayed reachable by name. Now a tool must both exist
+    in the closed code table and be permitted by the turn's frozen lists on
+    this exact host.
+    """
+    if tool not in READONLY_TOOLS:
+        return False
+    tags = namelists.tags_for(db, asset_id)
+    deny_id = _bound_list_id(db, turn, 'deny')
+    if deny_id and namelists.permits(db, deny_id, tool, tags):
+        return False
+    list_id = _bound_list_id(db, turn, 'readonly')
+    if not list_id:
+        return True
+    return namelists.permits(db, list_id, tool, tags)
 
 
 def _asset_row(db, asset_id):
@@ -436,7 +508,7 @@ def _table_exists(db, name):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
-def tool_spec(users, search_provider=None, mode="confirm", egress=None):
+def tool_spec(users, search_provider=None, mode="confirm", egress=None, readonly_tools=None):
     from .questions import tool_spec as question_tool_spec
     from .asset_memory import tool_spec as asset_memory_tool_spec
     specs = [question_tool_spec(), asset_memory_tool_spec()]
@@ -450,11 +522,16 @@ def tool_spec(users, search_provider=None, mode="confirm", egress=None):
     # reconsidered forever. Reading is not a privilege escalation — it is the
     # prerequisite for proposing a change worth approving — so the strictest
     # tool set is now ``readonly tools + no propose_change``, not "no tools".
+    allowed_reads = set(READONLY_TOOLS if readonly_tools is None else readonly_tools)
     from .readonly_tools import tool_spec as readonly_tool_spec
-    specs.extend(readonly_tool_spec())
+    specs.extend(spec for spec in readonly_tool_spec()
+                 if spec['function']['name'] in allowed_reads)
     # Grouped reads fan out to the same read-only channel, so they carry the same
-    # authority and belong in every mode too (§52.4).
-    specs.append(READ_MANY_SPEC)
+    # authority and belong in every mode too (§52.4). With no read tool allowed
+    # there is nothing to fan out, so the tool is withheld rather than offered
+    # as an always-refusing shell.
+    if allowed_reads:
+        specs.append(read_many_spec(sorted(allowed_reads)))
     # readonly turns deliberately withhold the execution tool entirely. This is a
     # real capability boundary: a jailbroken prompt still has nothing to call.
     if users and mode != "readonly":
@@ -476,13 +553,17 @@ def tool_spec(users, search_provider=None, mode="confirm", egress=None):
     return specs
 
 
-def tools_for_turn(turn, settings, search_provider, egress=None, behavior=None):
+def tools_for_turn(turn, settings, search_provider, egress=None, behavior=None, db=None):
     """Expose tools according to the turn's immutable mode + selected accounts.
 
     ``behavior`` is the capability the turn's mode resolves to (readonly /
     confirm / direct), looked up from the mode table by the caller. Derived modes
     carry their parent's behaviour, so this function never has to know about
     them: it branches on capability, never on a mode name.
+
+    ``db`` lets the advertised read surface follow the turn's frozen read name
+    list. Without it (older callers and unit tests), the full code table is
+    offered and the per-call check still enforces the list.
     """
     users = json.loads(turn["execution_users"])
     mode = behavior or turn["mode"]
@@ -491,7 +572,8 @@ def tools_for_turn(turn, settings, search_provider, egress=None, behavior=None):
     # entirely, which is the strictest outcome available here.
     if mode not in MODES:
         mode = "readonly"
-    return tool_spec(users, search_provider, mode, egress) or None
+    allowed_reads = readonly_offered_tools(db, turn) if db is not None else None
+    return tool_spec(users, search_provider, mode, egress, allowed_reads) or None
 
 
 class RoleEngine:
@@ -521,7 +603,7 @@ class RoleEngine:
         # downstream branches on this behaviour rather than on a mode name, so a
         # fork cannot widen authority by being named something.
         tools = tools_for_turn(turn, settings, self.search_provider, self.egress,
-                               self.behavior(db, turn))
+                               self.behavior(db, turn), db)
         return build_body(self.app, db, turn, settings, self.default_model, tools)
 
     def _advance_fanout(self, db, parent, payload):
@@ -820,6 +902,18 @@ class RoleEngine:
                     chosen, rejected = fanout.plan(
                         request, tool, params,
                         lambda aid: _asset_row(db, aid))
+                    # The read name list is per host: a tool may be permitted
+                    # globally but scoped to other tags, or denied on this one.
+                    kept = []
+                    for asset_id in chosen:
+                        if readonly_tool_permitted(db, current, tool, asset_id):
+                            kept.append(asset_id)
+                        else:
+                            rejected.append({'asset_id': asset_id,
+                                             'reason': 'TOOL_NOT_IN_READONLY_LIST'})
+                    if not kept:
+                        raise ValueError('TOOL_NOT_IN_READONLY_LIST')
+                    chosen = kept
                 except (ValueError, fanout.FanoutRejected, ReadonlyRejected):
                     set_turn_state(db, turn['id'], 'failed', 'MODEL_TOOL_AUTHORIZATION_OR_SCHEMA_REJECTED')
                     self.audit(db, 'model.tool_rejected', turn['id'], 'service', {'call_id': calls[0]['id'], 'tool': name})
@@ -879,6 +973,8 @@ class RoleEngine:
                     if asset is None or asset['retired_at'] is not None \
                             or run_as not in json.loads(asset['allowed_users']) or run_as not in users_now:
                         raise ValueError('Account unavailable on asset')
+                    if not readonly_tool_permitted(db, current, name, asset_id):
+                        raise ValueError('TOOL_NOT_IN_READONLY_LIST')
                 except (ValueError, ReadonlyRejected):
                     set_turn_state(db, turn['id'], 'failed', 'MODEL_TOOL_AUTHORIZATION_OR_SCHEMA_REJECTED')
                     self.audit(db, 'model.tool_rejected', turn['id'], 'service', {'call_id': call_id, 'tool': name})

@@ -64,7 +64,8 @@ def names_in_request(body):
 
 
 READONLY_CHANNEL = ['read_file', 'list_dir', 'file_stat', 'disk_usage', 'memory_info',
-                    'process_list', 'service_status', 'journal_logs', 'k8s_get', 'k8s_logs']
+                    'process_list', 'service_status', 'journal_logs', 'k8s_get', 'k8s_logs',
+                    'listening_ports', 'network_info', 'systemd_overview']
 
 
 def test_tool_spec_omits_execution_tool_in_readonly():

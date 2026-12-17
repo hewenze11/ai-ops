@@ -132,10 +132,11 @@ def plan(req, tool, params, asset_lookup):
     return chosen, rejected
 
 
-ALLOWED_TOOLS = frozenset({
-    'read_file', 'list_dir', 'file_stat', 'disk_usage', 'memory_info',
-    'process_list', 'service_status', 'journal_logs', 'k8s_get', 'k8s_logs',
-})
+from .readonly_tools import PROGRAMS as _READONLY_PROGRAMS
+
+# Derived from the single closed table instead of a second literal, so adding a
+# read tool cannot leave fan-out silently one release behind.
+ALLOWED_TOOLS = frozenset(_READONLY_PROGRAMS)
 
 
 def create(db, *, group_id, turn_id, tool, params, asset_ids, now=None):

@@ -57,6 +57,33 @@ def test_journal_logs_has_bounded_line_count():
         build('journal_logs', {'lines': 999999})
 
 
+def test_journal_time_window_and_priority_are_structured():
+    program, argv = build('journal_logs', {'unit': 'nginx', 'since_minutes': 30, 'priority': 'err'})
+    assert argv == ['--no-pager', '-n', '200', '-u', 'nginx', '-p', 'err',
+                    '--since', '30 minutes ago', '--output=short-iso']
+    # The model cannot put free text into --since or -p.
+    with pytest.raises(ReadonlyRejected):
+        build('journal_logs', {'since_minutes': '30 minutes ago'})
+    with pytest.raises(ReadonlyRejected):
+        build('journal_logs', {'since_minutes': 0})
+    with pytest.raises(ReadonlyRejected):
+        build('journal_logs', {'priority': 'err; reboot'})
+
+
+def test_network_and_systemd_tools_are_fixed_shapes():
+    assert build('listening_ports', {}) == ('/usr/bin/ss', ['-lntup'])
+    assert build('network_info', {'what': 'addresses'}) == ('/usr/bin/ip', ['-br', 'addr'])
+    assert build('network_info', {'what': 'routes'}) == ('/usr/bin/ip', ['route', 'show'])
+    assert build('systemd_overview', {'kind': 'failed'}) == (
+        '/usr/bin/systemctl', ['--failed', '--no-pager', '--plain'])
+    assert build('systemd_overview', {'kind': 'timers'}) == (
+        '/usr/bin/systemctl', ['list-timers', '--all', '--no-pager', '--plain'])
+    with pytest.raises(ReadonlyRejected):
+        build('network_info', {'what': 'addr; id'})
+    with pytest.raises(ReadonlyRejected):
+        build('systemd_overview', {'kind': 'stop'})
+
+
 def test_kubectl_surface_is_get_and_logs_only():
     program, argv = build('k8s_get', {'kind': 'pods', 'namespace': 'kube-system'})
     assert program == '/usr/bin/kubectl' and argv[:2] == ['get', 'pods']

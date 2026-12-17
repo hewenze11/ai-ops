@@ -1,0 +1,115 @@
+# 运维工具集：完备性与安全性（2026-12-17）
+
+用户给工具集定的两个目标，二者冲突时**安全优先，但不以牺牲常用运维能力为借口**：
+
+1. **完备性**：运维现场要做的事，工具集要有对应的结构化动作，尽量不把 AI 逼到
+   `shell.run`；无人值守场景只靠白名单里 `auto_approvable` 的动作也能形成闭环。
+2. **安全性**：AI 只能从工具表里选动作和结构化参数，**不能通过工具绕过权限预设**
+   （模式、只读名单、写名单、黑名单、主机标签、账号授权、资产状态）。
+
+## 1. 安全不变量（所有新工具必须满足）
+
+1. **封闭工具表**：读工具只有 `ai_ops/readonly_tools.py` 的 `PROGRAMS` 表；写动作只有
+   `ai_ops/actions.py` 的 `ACTIONS` 表。模型参数里没有 `command` / `args` / `program`
+   这类逃生口。
+2. **固定 argv，无 shell**：每个工具把结构化参数映射成唯一 argv；只读通道以 argv 直
+   `execve`（Agent 侧 `readonly.py` 独立复算并复验），SSH 连接器也重新从 params 推导，
+   任何与工具表不一致的载荷一律拒绝，不会退回 `sh -c`。
+3. **双端校验**：控制面校验一次，Agent 在 execve 前用自己的副本再校验一次；
+   `tests/test_cross_repo_parity.py` 保证两边的程序表、推导逻辑、动作表不会悄悄漂移。
+4. **运行时名单**：每轮开始时固化 `(mode, readonly_list, write_list, deny_list)`。
+   - 读工具调用必须同时在代码表内、被本轮只读名单允许、未被黑名单命中，且按目标
+     主机标签匹配规则作用域（`namelists.permits`）。
+   - 同一规则也决定**下发给模型的工具菜单**；名单外的读工具不会出现在请求里，连
+     `read_many` 的 `tool` 枚举也同步收窄（`readonly_offered_tools`）。
+   - `read_many` 对每台目标主机逐台做同样的名单与标签校验。
+   - 写动作继续走 `write_list` + 触发器动作子集 + `decide()`；名单缺失时回退到平台
+     默认名单，绝不解释为“全部允许”。
+5. **身份与 OS 权限是第二道边界**：读通道拒绝 root（除非显式 `allow_root_readonly`），
+   以本轮选中的受限账号执行；文件读取仍受目标机属主/ACL 约束、软链接被拒；
+   Agent 写文件要求目标文件属主就是 `run_as`，避免越权替换 root 拥有的文件。
+6. **脱敏先于模型**：只读输出在 Agent 侧或连接器出口先打码/凭证化再回传；现有读工具
+   都是“整段返回”而不是内容谓词，因此不存在用谓词逐字符猜密钥的预言机。
+   **一旦要加 grep / head / tail / wc 这类 AI 可控谓词，必须先实现 §45.1 的
+   `read_sanitized` 中间层（先整读脱敏，谓词只作用于脱敏后的文本），否则不许加。**
+7. **外联是独立能力档**：任何会向目标外发起网络请求的工具（HTTP 探测、DNS 查询等）
+   不能混进“只读即自动放行”的集合，必须先按 §51.3 标注 `capability: egress` 并走
+   静态出站白名单；模型无法在运行时申请。
+8. **新增工具三问**：是否只读/最少副作用？输入输出会不会带出内网数据？能否被外部内容
+   操纵？三问不过，不进表；过不了就留到有对应控制手段时再做。
+
+## 2. 现有工具清单（2026-12-17）
+
+### 2.1 只读工具（13 个，任何模式可用，免审批；受本轮只读名单约束）
+
+| 工具 | 固定程序/形态 | 用途 |
+|---|---|---|
+| `read_file` | `cat --number` | 读取文本文件（输出前脱敏） |
+| `list_dir` | `ls -a` / `ls -la` | 列目录（可看长格式） |
+| `file_stat` | `stat` | 文件元数据 |
+| `disk_usage` | `df -h` | 文件系统用量 |
+| `memory_info` | `free -m` | 内存概况 |
+| `process_list` | `ps -eo pid,ppid,user,pcpu,pmem,etime,args` | 进程列表 |
+| `service_status` | `systemctl status`（只读动词） | 单个 unit 状态 |
+| `journal_logs` | `journalctl -n N [-u unit] [-p 级别] [--since N分钟前]` | 系统日志，可按时间窗与级别过滤 |
+| `k8s_get` | `kubectl get [-n ns] [-o wide]` | K8s 查询 |
+| `k8s_logs` | `kubectl logs --tail N` | Pod 日志 |
+| `listening_ports` | `ss -lntup` | 监听中的 TCP/UDP 端口 |
+| `network_info` | `ip -br addr / route show / -br link / neigh show` | 地址、路由、链路、邻居表（不发包） |
+| `systemd_overview` | `systemctl --failed / list-timers / list-units --type=service` | 失败单元、定时器、服务概览 |
+
+多机同项只读走 `read_many`：一次最多 50 台，按结果分组（ok/unreachable/timeout/…），
+每台独立过名单与标签校验。
+
+### 2.2 写动作（12 个，走 `propose_change` / `start_task` 与策略引擎）
+
+| 动作 | 说明 | direct 自动 | 可由触发器无人值守 |
+|---|---|---|---|
+| `service.restart` / `service.reload` | 指定 unit 重启/重载 | 是 | 是（需配进 trigger_actions） |
+| `service.start` / `service.stop` | 启停 unit | 否 | 否 |
+| `file.write` / `file.append` / `file.patch` / `file.restore` | 整写/追加/片段替换/从备份恢复 | 否 | 否 |
+| `log.rotate` | 截断日志文件 | 是 | 是 |
+| `disk.clean_temp` | 删目录下 N 天前临时文件（仅一层） | 是 | 是 |
+| `k8s.rollout_restart` | K8s Deployment/StatefulSet/DaemonSet 滚动重启 | 是 | 是 |
+| `shell.run` | 任意 shell 命令 | 否 | 否（永不无人值守） |
+
+文件类动作带 `base_sha256` 绑定、diff 预览与审批哈希；禁止路径基线始终生效。
+
+## 3. 当前完备性盘点
+
+| 运维域 | 已能通过白名单完成 | 缺口（只能靠 `shell.run` 或做不到） |
+|---|---|---|
+| 主机概况 | 内存、磁盘、进程、监听端口、地址/路由/链路/邻居、失败服务/定时器/服务列表、journal 时间窗与级别过滤 | 负载/uptime/IO/SMART/证书到期等快照（可用 `read_file` 读 /proc 作为临时替代） |
+| 服务管理 | 查状态、重启、重载、启停 | `daemon-reload`、enable/disable、timer 触发、包安装/升级 |
+| 日志排障 | journal 按 unit、行数、时间、级别；整文件读取 | 大文件尾部/片段/关键字检索（需先做脱敏后谓词层）、容器 stdout 日志（Docker json-log）、应用日志目录权限（默认 ACL 只覆盖 `/var/log`、`/etc/nginx`、`/etc/systemd/system`、`/etc/ai-ops-agent`） |
+| 网络连通性 | 看本机地址、路由、监听端口、邻居 | DNS 解析、TCP/HTTP 探测、TLS 证书检查、防火墙规则（涉及出站能力与安全策略，待设计） |
+| 容器 | 无 | Docker/Compose ps/logs/inspect/stats；`docker` 组等价 root，不能简单给只读账号，需受控助手或显式 opt-in |
+| K8s | get/describe/logs/top/version、rollout restart | 全 namespace、label selector、events、rollout status/history/undo、scale、配置对象查看 |
+| 配置变更 | 文本文件整写/片段替换/追加/恢复；服务重载 | 改 root 拥有文件时 Agent 的 ops 账号被属主检查拦住；无 chmod/chown/mkdir/rm/mv；无二进制/脚本传输；无包、用户、证书、防火墙、cron 管理 |
+| 验证闭环 | 改后可再读状态/日志/端口 | 没有 HTTP 健康检查、等待就绪再确认、指标时序查询 |
+
+## 4. 已落地（2026-12-17）
+
+- **修掉一个权限绕过**：此前 `readonly_list` 与 `deny_list` 只写入轮次快照，对读工具调用
+  从未生效——名单收窄后模型仍能按工具名调用被移除的读工具。现在在运行时强制：
+  菜单过滤、单工具调用拒绝、`read_many` 逐主机校验（`tests/test_readonly_name_list.py`）。
+- **只读工具从 10 个扩到 13 个**：`listening_ports`、`network_info`、`systemd_overview`。
+- **`journal_logs` 支持 `since_minutes` 与 `priority`**（结构化参数，模型文本不进
+  journalctl 参数解析）。
+- 两仓测试：主服务 899 passed / 5 skipped，Agent 201 passed / 37 skipped；跨仓一致性
+  用例覆盖新工具。209 部署后需执行一次平台默认名单 drift apply，让已有绑定拿到新规则。
+
+## 5. 下一批（按优先级，仍需逐个可独立验收）
+
+1. **`read_sanitized` 中间层 + 日志/文件检索**：Agent 与连接器先整读脱敏，再允许
+   `file.search`（固定选项、字数上限）、带偏移的 `read_file` / `tail`。没有这层不加
+   任何谓词工具（§45.1）。
+2. **容器只读**：单独设计安全形态（受控助手或显式开 root 只读），不要用“把账号加进
+   docker 组”换功能。
+3. **受控的写权限模型**：用 sudoers 精确授权文件/命令（如只允许写某几个配置文件、
+   `systemctl daemon-reload`），而不是给 Agent ops 账号 root。
+4. **受控外联探测**：在 §51.3 的静态出站白名单下提供 DNS/TCP/HTTP 状态探测（不回
+   应正文），默认关闭、按主机开启。
+5. **K8s 与主机管理补齐**：events、rollout 历史/回滚、配置查看；包版本查询、证书
+   到期、`systemd-analyze` 等只读项优先。
+6. **验证闭环**：改动后的健康检查动作（只读）与失败回滚策略，作为变更集的配套。

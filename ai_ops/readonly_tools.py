@@ -30,7 +30,12 @@ PROGRAMS: dict[str, str] = {
     'journal_logs': '/usr/bin/journalctl',
     'k8s_get': '/usr/bin/kubectl',
     'k8s_logs': '/usr/bin/kubectl',
+    'listening_ports': '/usr/bin/ss',
+    'network_info': '/usr/bin/ip',
+    'systemd_overview': '/usr/bin/systemctl',
 }
+
+JOURNAL_PRIORITIES = ('emerg', 'alert', 'crit', 'err', 'warning', 'notice', 'info', 'debug')
 
 # Tools that may only ever run `status`/`cat`-style verbs.
 SYSTEMCTL_VERBS = ('status', 'is-active', 'is-failed', 'is-enabled', 'show')
@@ -156,6 +161,18 @@ def build(tool: str, params: dict) -> tuple[str, list[str]]:
             if not UNIT.match(str(unit)):
                 raise ReadonlyRejected('UNIT_INVALID')
             argv += ['-u', str(unit)]
+        priority = params.get('priority')
+        if priority is not None:
+            if str(priority) not in JOURNAL_PRIORITIES:
+                raise ReadonlyRejected('PRIORITY_INVALID')
+            argv += ['-p', str(priority)]
+        since = params.get('since_minutes')
+        if since is not None:
+            if type(since) is not int or not 1 <= since <= 10080:
+                raise ReadonlyRejected('SINCE_INVALID')
+            # A fixed phrase built from an integer: no model text ever reaches
+            # journalctl's --since parser.
+            argv += ['--since', '%d minutes ago' % since]
         program, argv = PROGRAMS[tool], argv + ['--output=short-iso']
     elif tool in ('k8s_get', 'k8s_logs'):
         namespace = str(params.get('namespace') or 'default')
@@ -180,6 +197,32 @@ def build(tool: str, params: dict) -> tuple[str, list[str]]:
             if not isinstance(lines, int) or not 1 <= lines <= 2000:
                 raise ReadonlyRejected('LINES_INVALID')
             argv = ['logs', str(name), '-n', namespace, '--tail', str(lines)]
+    elif tool == 'listening_ports':
+        # Listening sockets only: -l keeps this a snapshot, -n avoids DNS
+        # (and therefore avoids sending packets), -t/-u both protocols, -p
+        # names a process only when the read account can see it.
+        program, argv = PROGRAMS[tool], ['-lntup']
+    elif tool == 'network_info':
+        what = str(params.get('what') or '')
+        shapes = {
+            'addresses': ['-br', 'addr'],
+            'routes': ['route', 'show'],
+            'links': ['-br', 'link'],
+            'neighbors': ['neigh', 'show'],
+        }
+        if what not in shapes:
+            raise ReadonlyRejected('NETWORK_KIND_INVALID')
+        program, argv = PROGRAMS[tool], shapes[what]
+    elif tool == 'systemd_overview':
+        kind = str(params.get('kind') or '')
+        shapes = {
+            'failed': ['--failed', '--no-pager', '--plain'],
+            'timers': ['list-timers', '--all', '--no-pager', '--plain'],
+            'services': ['list-units', '--type=service', '--no-pager', '--plain'],
+        }
+        if kind not in shapes:
+            raise ReadonlyRejected('SYSTEMD_KIND_INVALID')
+        program, argv = PROGRAMS[tool], shapes[kind]
     else:
         raise ReadonlyRejected('TOOL_UNKNOWN')
     _check_argv(program, argv)
@@ -203,6 +246,10 @@ def tool_spec() -> list[dict]:
     unit = {"type": "string", "description": "systemd unit name, e.g. nginx.service"}
     lines = {"type": "integer", "minimum": 1, "maximum": 2000}
     ns = {"type": "string", "description": "Kubernetes namespace."}
+    priority = {"type": "string", "enum": list(JOURNAL_PRIORITIES),
+                "description": "Highest-priority (most severe) level to include, e.g. err."}
+    since = {"type": "integer", "minimum": 1, "maximum": 10080,
+             "description": "Only entries from the last N minutes (max 7 days)."}
     return [
         fn('read_file', 'Read a text file (with line numbers). Secret values are masked before you see them.', {'path': path}, ['path']),
         fn('list_dir', 'List a directory.', {'path': path, 'long': {'type': 'boolean'}}, ['path']),
@@ -211,7 +258,10 @@ def tool_spec() -> list[dict]:
         fn('memory_info', 'Memory usage summary.', {}, []),
         fn('process_list', 'All processes with pid, user, cpu, mem, elapsed, args.', {}, []),
         fn('service_status', 'systemd unit status. Read-only verbs only.', {'unit': unit}, ['unit']),
-        fn('journal_logs', 'Recent systemd journal lines, optionally for one unit.', {'unit': unit, 'lines': lines}, []),
+        fn('journal_logs', 'Recent systemd journal lines, optionally for one unit, a time window and a minimum severity.', {'unit': unit, 'lines': lines, 'priority': priority, 'since_minutes': since}, []),
         fn('k8s_get', 'kubectl get <kind> [-n ns] [-o wide], optionally one object.', {'kind': {'type': 'string'}, 'name': {'type': 'string'}, 'namespace': ns}, ['kind']),
         fn('k8s_logs', 'kubectl logs <pod> --tail N.', {'name': {'type': 'string'}, 'namespace': ns, 'lines': lines}, ['name']),
+        fn('listening_ports', 'Listening TCP and UDP sockets (ss -lntup). Owning process names appear when the read account can see them.', {}, []),
+        fn('network_info', 'Network view: addresses, routes, links or neighbours. No packet is sent.', {'what': {'type': 'string', 'enum': ['addresses', 'routes', 'links', 'neighbors']}}, ['what']),
+        fn('systemd_overview', 'systemd overview: failed units, all timers, or loaded services.', {'kind': {'type': 'string', 'enum': ['failed', 'timers', 'services']}}, ['kind']),
     ]

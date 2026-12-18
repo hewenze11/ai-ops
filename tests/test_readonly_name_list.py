@@ -172,3 +172,41 @@ def test_read_many_checks_the_list_per_host():
         final("should not get here")])
     assert turn["state"] == "failed", "fan-out must not bypass the per-host scope check"
 
+
+def test_view_round_trip_through_role_engine():
+    client = setup(make_client())
+    turn_id = send(client)
+    model, turn = run(client, turn_id, [call_tool('read_file', {
+        'asset_id': 'web1', 'run_as': 'ops_read', 'path': '/var/log/app.log',
+        'view': {'contains': 'timeout', 'limit': 1}}), final('done')])
+    assert turn['state'] == 'waiting_tool'
+    engine = client.app.state.role_engine
+    with engine.transaction() as db:
+        task = db.execute('SELECT * FROM tasks WHERE turn_id=?', (turn_id,)).fetchone()
+        assert json.loads(task['payload'])['args'] == ['--number', '--', '/var/log/app.log']
+        result = {'status': 'succeeded', 'output_truncated': False,
+                  'stdout': 'normal\ntimeout first\ntimeout second\n', 'stderr': ''}
+        db.execute("UPDATE tasks SET state='succeeded',result=? WHERE id=?",
+                   (json.dumps(result), task['id']))
+    engine.advance(model)
+    tools = [m for m in model.requests[-1]['messages'] if m['role'] == 'tool']
+    response = json.loads(tools[-1]['content'])
+    assert response['stdout'] == 'timeout first'
+    assert response['view']['more'] and response['view']['matches'] == 2
+
+
+def test_view_does_not_expand_host_scope():
+    for many in (False, True):
+        client = setup(make_client())
+        scoped = make_list(client, 'readonly', [
+            {'rule_id': 'r-prod', 'action': 'read_file', 'hosts': ['prod']}])
+        bind(client, 'readonly', readonly_list=scoped)
+        params = {'path': '/var/log/app.log', 'view': {'contains': 'timeout'}}
+        call = (call_tool('read_many', {'tool': 'read_file', 'params': params,
+                                       'asset_ids': ['web1'], 'run_as': 'ops_read'}) if many else
+                call_tool('read_file', dict(params, asset_id='web1', run_as='ops_read')))
+        _, turn = run(client, send(client), [call])
+        assert turn['state'] == 'failed'
+        with client.app.state.role_engine.transaction() as db:
+            assert not db.execute('SELECT 1 FROM tasks').fetchone()
+

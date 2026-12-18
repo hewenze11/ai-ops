@@ -127,6 +127,12 @@ def build(tool: str, params: dict) -> tuple[str, list[str]]:
     a shell string, and never passes user text through a shell.
     """
     params = params or {}
+    if 'view' in params:
+        from . import read_sanitized
+        try:
+            read_sanitized.validate(tool, params['view'])
+        except ValueError as exc:
+            raise ReadonlyRejected(str(exc)) from exc
     if tool == 'read_file':
         path = _normalize(str(params.get('path') or ''))
         program, argv = PROGRAMS[tool], ['--number', '--', path]
@@ -237,8 +243,12 @@ def tool_spec() -> list[dict]:
     asset and the native account so the server can bind the call to a turn's
     granted accounts, exactly like execute_command does.
     """
+    from . import read_sanitized
+
     def fn(name, description, properties, required):
         all_props = {'asset_id': ASSET, 'run_as': RUN_AS, **properties}
+        if name in read_sanitized.SOURCES:
+            all_props['view'] = read_sanitized.SCHEMA
         return {"type": "function", "function": {"name": name, "description": description,
                 "parameters": {"type": "object", "additionalProperties": False,
                                "properties": all_props, "required": ['asset_id', 'run_as'] + required}}}

@@ -453,7 +453,11 @@ def _tool_output(task):
     try:
         body = json.loads(raw)
     except ValueError:
-        return raw
+        body = None
+    if not isinstance(body, dict):
+        return json.dumps({'status': 'failed', 'error_code': 'RESULT_UNREADABLE'})
+    from .read_sanitized import project
+    body = project(task, body)
     handles = body.pop('credentials', None) if isinstance(body, dict) else None
     if handles:
         body['credentials_found'] = [{'id': h.get('id'), 'name': h.get('name')} for h in handles]

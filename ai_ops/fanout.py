@@ -174,7 +174,7 @@ def finish(db, group_id):
                ('done', time.time(), group_id))
 
 
-def child_outcome(task_row):
+def child_outcome(task_row, view_info=None):
     """Classify one child task for the aligned answer.
 
     The distinctions matter more than the text. "unreachable", "timed out" and
@@ -195,6 +195,12 @@ def child_outcome(task_row):
         result = json.loads(task_row['result']) if task_row['result'] else {}
     except ValueError:
         return 'malformed', 'RESULT_UNREADABLE', ''
+    if not isinstance(result, dict):
+        return 'malformed', 'RESULT_UNREADABLE', ''
+    from .read_sanitized import project
+    result = project(task_row, result)
+    if view_info is not None and isinstance(result.get('view'), dict):
+        view_info.update(result['view'])
     code = result.get('error_code')
     status = result.get('status')
     # Not clipped here: clipping is the assembler's job, because only it knows
@@ -229,6 +235,7 @@ def assemble(group, children, task_lookup, include_text=True):
         # marked value. Re-deriving from the task row would turn a deliberate
         # "we gave up waiting" back into "no result", which reads to a model as
         # "this host returned nothing" -- a different and wrong conclusion.
+        view_info = {}
         state = child['state'] if 'state' in child.keys() else None
         if state == 'timeout':
             kind, code, text = 'timeout', child['error_code'] or 'TIMEOUT', ''
@@ -240,17 +247,17 @@ def assemble(group, children, task_lookup, include_text=True):
             # Reported as good by the result hook. Still look up the text, but
             # do not let a missing task row demote a settled child to
             # "no_result": the outcome is already known, only the bytes are absent.
-            kind, code, text = child_outcome(task_lookup(child['task_id']))
+            kind, code, text = child_outcome(task_lookup(child['task_id']), view_info)
             if kind == 'no_result':
                 kind = 'ok'
         elif state == 'failed':
-            kind, code, text = child_outcome(task_lookup(child['task_id']))
+            kind, code, text = child_outcome(task_lookup(child['task_id']), view_info)
             if kind == 'ok':
                 # The hook recorded a failure; trust it over a task row that may
                 # have been overwritten since.
                 kind = 'failed'
         else:
-            kind, code, text = child_outcome(task_lookup(child['task_id']))
+            kind, code, text = child_outcome(task_lookup(child['task_id']), view_info)
         outcomes.setdefault(kind, []).append(child['asset_id'])
         if kind != 'ok':
             failures.append({'asset_id': child['asset_id'],
@@ -267,6 +274,8 @@ def assemble(group, children, task_lookup, include_text=True):
         # stopped reading" are not confused.
         rows.append({'asset_id': child['asset_id'], 'text': clipped,
                      'truncated': len(text) > len(clipped)})
+        if view_info:
+            rows[-1]['view'] = view_info
         budget -= len(clipped)
     answer = {
         'tool': group['tool'],

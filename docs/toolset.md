@@ -81,7 +81,7 @@
 |---|---|---|
 | 主机概况 | 内存、磁盘、进程、监听端口、地址/路由/链路/邻居、失败服务/定时器/服务列表、journal 时间窗与级别过滤 | 负载/uptime/IO/SMART/证书到期等快照（可用 `read_file` 读 /proc 作为临时替代） |
 | 服务管理 | 查状态、重启、重载、启停 | `daemon-reload`、enable/disable、timer 触发、包安装/升级 |
-| 日志排障 | journal 按 unit、行数、时间、级别；整文件读取 | 大文件尾部/片段/关键字检索（需先做脱敏后谓词层）、容器 stdout 日志（Docker json-log）、应用日志目录权限（默认 ACL 只覆盖 `/var/log`、`/etc/nginx`、`/etc/systemd/system`、`/etc/ai-ops-agent`） |
+| 日志排障 | journal 按 unit、行数、时间、级别；完整采集窗口内的脱敏字面检索、分页与末尾选行 | 超出采集上限的大文件检索与尾部读取、容器 stdout 日志（Docker json-log）、应用日志目录权限（默认 ACL 只覆盖 `/var/log`、`/etc/nginx`、`/etc/systemd/system`、`/etc/ai-ops-agent`） |
 | 网络连通性 | 看本机地址、路由、监听端口、邻居 | DNS 解析、TCP/HTTP 探测、TLS 证书检查、防火墙规则（涉及出站能力与安全策略，待设计） |
 | 容器 | 无 | Docker/Compose ps/logs/inspect/stats；`docker` 组等价 root，不能简单给只读账号，需受控助手或显式 opt-in |
 | K8s | get/describe/logs/top/version、rollout restart | 全 namespace、label selector、events、rollout status/history/undo、scale、配置对象查看 |
@@ -101,9 +101,15 @@
 
 ## 5. 下一批（按优先级，仍需逐个可独立验收）
 
-1. **`read_sanitized` 中间层 + 日志/文件检索**：Agent 与连接器先整读脱敏，再允许
-   `file.search`（固定选项、字数上限）、带偏移的 `read_file` / `tail`。没有这层不加
-   任何谓词工具（§45.1）。
+1. **大文件检索仍待实现**。已落地的是完整采集窗口内的 `read_sanitized`：
+   `read_file`、`journal_logs`、`k8s_logs` 及其 `read_many` 复用原权限与 argv，
+   不另设 `file.search`。可传 `view: {"contains":"timeout","limit":10,"tail":true}`。
+   主服务只读已有脱敏内联结果，整段再次脱敏后按行做区分大小写的字面匹配（1–128 字符），
+   再从第 0 个匹配起跳过 `offset` 条或取末尾 `tail`（互斥），`limit` 默认 50、最大 200。
+   返回 `view.matches/offset/returned/more`；批量输出还须检查各主机的 `truncated`。
+   `output_truncated` 非明确 false 时拒绝检索（`VIEW_SOURCE_INCOMPLETE`），可缩小日志窗口。
+   不读原始归档；不改变未指定 view 的正常读取。脱敏仍受现有规则覆盖范围限制。
+   `tail` 指本次完整窗口，不是绕开采集上限的磁盘文件末尾读取；不同请求不共享快照。
 2. **容器只读**：单独设计安全形态（受控助手或显式开 root 只读），不要用“把账号加进
    docker 组”换功能。
 3. **受控的写权限模型**：用 sudoers 精确授权文件/命令（如只允许写某几个配置文件、

@@ -260,11 +260,13 @@ class LocalExecutor:
         except connector_kinds.KindRejected as error:
             base['error_code'] = 'READONLY_REJECTED:' + str(error)[:80]
             return base
+        from .log_stream import for_payload
+        scan = for_payload(payload)
         return self._execute_argv(payload.get('run_as'), [program] + argv,
                                   payload.get('timeout_seconds', 60), cancel_event,
-                                  base)
+                                  base, **({'scan': scan} if scan else {}))
 
-    def _execute_argv(self, run_as, argv, timeout, cancel_event, base):
+    def _execute_argv(self, run_as, argv, timeout, cancel_event, base, scan=None):
         """Run an already-validated argv as ``run_as``. No shell."""
         if os.name == 'nt':
             # The readonly table is POSIX paths; the local control host on
@@ -282,8 +284,11 @@ class LocalExecutor:
             return base
         out, err = bytearray(), bytearray()
         deadline = time.monotonic() + timeout
+        from . import log_stream
         try:
-            self._pump(proc, out, err, deadline, cancel_event)
+            self._pump(proc, scan if scan is not None else out, err, deadline, cancel_event)
+        except log_stream.ScanError as error:
+            base['error_code'] = str(error)
         except Exception:
             base['error_code'] = 'EXECUTION_FAILED'
         if proc.poll() is None:
@@ -293,6 +298,19 @@ class LocalExecutor:
         except Exception:
             self._terminate(proc)
             exit_code = None
+        if scan is not None:
+            if cancel_event is not None and cancel_event.is_set():
+                return {**log_stream.failed(base, 'CANCELLED_BY_OPERATOR'), 'status': 'cancelled'}
+            if base['error_code']:
+                return log_stream.failed(base, base['error_code'])
+            if time.monotonic() >= deadline or len(err) >= CHUNK:
+                return log_stream.failed(base, 'VIEW_SOURCE_INCOMPLETE')
+            if exit_code == 0:
+                try:
+                    return scan.finish({**base, 'status': 'succeeded', 'exit_code': 0,
+                                        'stderr': bytes(err).decode('utf-8', 'replace')})
+                except log_stream.ScanError as error:
+                    return log_stream.failed(base, str(error))
         chunk = 65536
         base['stdout'] = bytes(out[:chunk]).decode('utf-8', 'replace')
         base['stderr'] = bytes(err[:chunk]).decode('utf-8', 'replace')
@@ -438,6 +456,9 @@ class LocalExecutor:
                 if not events:
                     if proc.poll() is not None:
                         # Give the pipes one more non-blocking pass then stop.
+                        if hasattr(out, 'feed'):
+                            # A scan requires both EOFs, not just a process exit.
+                            continue
                         if not self._drain_ready(selector):
                             break
                     continue
@@ -449,7 +470,7 @@ class LocalExecutor:
                         except Exception:
                             pass
                         continue
-                    self._append(key.data, data, len(key.data) >= CHUNK)
+                    self._append(key.data, data, False)
                     if not selector.get_map() and proc.poll() is not None:
                         return
         finally:
@@ -457,7 +478,9 @@ class LocalExecutor:
 
     @staticmethod
     def _append(buffer, data, _full):
-        if data and len(buffer) < CHUNK:
+        if hasattr(buffer, 'feed'):
+            buffer.feed(data)
+        elif data and len(buffer) < CHUNK:
             buffer.extend(data[:CHUNK - len(buffer)])
 
     @staticmethod
@@ -470,7 +493,7 @@ class LocalExecutor:
                 data = b''
             if data:
                 drained = True
-                LocalExecutor._append(key.data, data, len(key.data) >= CHUNK)
+                LocalExecutor._append(key.data, data, False)
             else:
                 try:
                     selector.unregister(key.fileobj)

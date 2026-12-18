@@ -63,6 +63,10 @@ def project(task, result):
     # Apply the current baseline to the WHOLE inline snapshot before selection,
     # including across line breaks. Never filter first and redact the hits later.
     safe = redact_text(text)
+    if payload.get('tool') == 'read_file' and 'stream_view' in result:
+        # Connector-owned metadata, never taken from the model's params.
+        return {'status': 'succeeded', 'exit_code': 0, 'stdout': safe, 'stderr': '',
+                'output_truncated': False, 'view': result['stream_view']}
     term = view.get('contains', '')
     hits = [line for line in safe.splitlines() if term in line]
     limit = view.get('limit', 50)

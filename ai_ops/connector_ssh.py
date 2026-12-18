@@ -351,6 +351,9 @@ def _discover(result, kind, payload):
     """
     import hashlib
     from .baseline import apply as baseline_apply
+    if 'stream_view' in result:
+        # A projected, already masked line is not discovery evidence.
+        return []
     if kind != 'readonly':
         # A shell task's output is not a file read whose path we can cite, so a
         # handle from it would have no evidence trail. Refusing here keeps the
@@ -512,8 +515,10 @@ class ConnectorExecutor:
         # Validate first, connect second: an invalid task must not even cause a
         # connection attempt.
         info = self._connection(payload.get('asset_id'))
+        from .log_stream import for_payload
+        scan = for_payload(payload)
         result = self._execute(info, None, None, payload.get('timeout_seconds', 60),
-                               cancel_event, remote=remote)
+                               cancel_event, remote=remote, **({'scan': scan} if scan else {}))
         return result
 
     def _run_change(self, payload, cancel_event):
@@ -730,7 +735,7 @@ class ConnectorExecutor:
                 except Exception:
                     pass
 
-    def _execute(self, info, run_as, command, timeout, cancel_event, remote=None):
+    def _execute(self, info, run_as, command, timeout, cancel_event, remote=None, scan=None):
         """Run one command on the target.
 
         ``command`` is a shell string and is only used for ``kind=shell`` tasks
@@ -738,6 +743,7 @@ class ConnectorExecutor:
         built by ``connector_kinds`` for readonly and change tasks; when given,
         it is used verbatim and no ``/bin/sh -c`` wrapper is added.
         """
+        from . import log_stream
         result = {'claim_id': None, 'exit_code': None, 'stdout': '', 'stderr': '',
                   'error_code': None, 'output_truncated': False, 'status': 'failed'}
         if info is None:
@@ -780,6 +786,7 @@ class ConnectorExecutor:
         deadline = time.monotonic() + timeout
         exit_status = None
         connection_lost = False
+        scan_error = None
         try:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
@@ -792,7 +799,9 @@ class ConnectorExecutor:
                 if channel.recv_ready():
                     data = channel.recv(8192)
                     moved = True
-                    if len(out) < CHUNK:
+                    if scan is not None:
+                        scan.feed(data)
+                    elif len(out) < CHUNK:
                         out.extend(data[:CHUNK - len(out)])
                     if len(out) >= CHUNK:
                         truncated = True
@@ -806,11 +815,13 @@ class ConnectorExecutor:
                 if channel.exit_status_ready() and not channel.recv_ready() and not channel.recv_stderr_ready():
                     exit_status = channel.recv_exit_status()
                     break
-                if channel.closed:
+                if channel.closed and not (scan and moved):
                     connection_lost = True
                     break
                 if not moved:
                     time.sleep(0.05)
+        except log_stream.ScanError as error:
+            scan_error = str(error)
         except Exception:
             connection_lost = True
         result['stdout'] = bytes(out).decode('utf-8', 'replace')
@@ -837,6 +848,18 @@ class ConnectorExecutor:
             client.close()
         except Exception:
             pass
+        if scan is not None:
+            if scan_error:
+                return log_stream.failed(result, scan_error)
+            if result['status'] == 'succeeded':
+                if truncated or time.monotonic() >= deadline:
+                    return log_stream.failed(result, 'VIEW_SOURCE_INCOMPLETE')
+                if cancel_event is not None and cancel_event.is_set():
+                    return {**log_stream.failed(result, 'CANCELLED_BY_OPERATOR'), 'status': 'cancelled'}
+                try:
+                    return scan.finish(result)
+                except log_stream.ScanError as error:
+                    return log_stream.failed(result, str(error))
         return result
 
 

@@ -4,7 +4,7 @@
 #   --build-arg PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
 # on such a host.
 ARG PIP_INDEX_URL=https://pypi.org/simple
-FROM python:3.12-slim AS build
+FROM python:3.13-slim AS build
 ARG PIP_INDEX_URL
 WORKDIR /src
 COPY pyproject.toml LICENSE ./
@@ -18,7 +18,7 @@ RUN pip install --no-cache-dir --index-url "$PIP_INDEX_URL" build && python -m b
 # 两个目标互相抵着，唯一干净的做法是拆成两个文件。
 
 # No test state, configuration, tokens or model credentials are baked in.
-FROM python:3.12-slim AS runtime
+FROM python:3.13-slim AS runtime
 ARG PIP_INDEX_URL
 LABEL org.opencontainers.image.source="https://github.com/hewenze11/ai-ops"
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 AI_OPS_HOST=0.0.0.0 AI_OPS_PORT=8765 AI_OPS_DB=/data/control.db

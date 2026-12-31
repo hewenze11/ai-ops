@@ -1026,7 +1026,7 @@ class RoleEngine:
                     if asset is None or asset['retired_at'] is not None \
                             or run_as not in json.loads(asset['allowed_users']) or run_as not in users_now:
                         raise ValueError('Account unavailable on asset')
-                    if steps[0]['program'] == '__verified_patch_v1__':
+                    if steps[0]['program'] in ('__verified_patch_v1__', '__verified_file_v1__', '__verified_service_v1__'):
                         if asset['connection_type'] != 'agent':
                             raise actions.ChangeRejected('VERIFIED_PATCH_REQUIRES_AGENT')
                         if not readonly_tool_permitted(db, current, 'health_http', asset_id):

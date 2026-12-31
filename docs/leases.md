@@ -1,6 +1,6 @@
 # 任务租约与未知执行处置
 
-本页描述当前实现（服务端 schema 5）。核心原则：**租约只是观测，未知执行只能由人下结论。**
+本页描述当前实现（服务端 schema 5）。核心原则：**租约过期不重派；过期后转为明确未知执行，最终结论仍由人下。**
 
 ## 任务租约
 
@@ -15,11 +15,14 @@ Agent 每次领取任务都会开一条租约：
 
 自动重派意味着把一条可能已经在目标机上跑过的命令再发一次。对 `rm`、`systemctl restart` 这类操作，重派的代价远高于"卡住等人看一眼"。所以当前实现：
 
-- 租约过期只出现在 `GET /api/v1/operator/attention` 的 `stale_leases` 里，并明确标注"未重派"；
-- 任务保持 `claimed`，同角色后续任务继续排队；
-- 想继续必须由人处置：确认机器实际状态后，用下面的未知处置接口，或（如果确实从未执行）后续再设计一条显式的"确认未执行并重排"路径。
+后台租约巡检（`AI_OPS_LEASE_WATCH_ENABLED`，默认开启）发现租约过期且任务仍为 `claimed` 时，把它转为 `unknown`：
 
-也就是说：**租约解决的是"看得见卡在哪"，不是"自动帮你重试"。**
+- 写入 `result.status=unknown`、`error_code=LEASE_EXPIRED_NO_RESULT`，关闭租约；
+- 关联角色轮次进入 `blocked_unknown`，后续同角色任务不会越过它；
+- 在 `task_controls` 记录 `lease.expired_unknown`，并写审计事件 `task.lease_expired_unknown`；
+- 旧 Agent 之后补报的结果会因任务不再是 `claimed` 而返回 409，不会覆盖未知结论，也不会被重放。
+
+`GET /api/v1/operator/attention` 仍会展示 `stale_leases`（明确标注"未重派"）和 `unknown_executions`。管理员必须用下面的未知处置接口给出结论；没有自动重试，也没有自动释放队列。
 
 ## 未知执行处置
 
@@ -72,7 +75,7 @@ POST /api/v1/tasks/{task_id}/resolve
 - **执行结果已落盘，回传被拒绝（HTTP 503）**：重启 Agent 后补报本地 `result_ready`，最终记录 `VERIFIED`。不重新执行补丁。
 - **文件已写入，Agent 在形成最终结果前退出**：重启时本地任务仍是 `started`，Agent 回报 `AGENT_RESTART_EXECUTION_UNKNOWN`。原轮次进入 `blocked_unknown`，同角色下一条已批准的写任务在真实领单周期仍保持排队；管理员显式 `abandon` 后才放行，原任务不被改报成功或失败。
 
-两种场景均核对了文件字节、inode 和修改时间未在重启后变化，Agent 日志只记录一次写入意图，控制面只记录一次最终结果。验收覆盖的是 Agent 进程重启，不代表断电持久性或永久失联的自动处置；Agent 未恢复回报时，过期租约仍不会自动重派。
+两种场景均核对了文件字节、inode 和修改时间未在重启后变化，Agent 日志只记录一次写入意图，控制面只记录一次最终结果。验收覆盖的是 Agent 进程重启，不代表断电持久性；Agent 永久失联时，过期租约由巡检转为 `unknown`，等管理员处置，不会自动重派。
 
 ## 积压风险与恢复建议
 

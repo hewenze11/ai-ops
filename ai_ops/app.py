@@ -194,8 +194,40 @@ CREATE TABLE IF NOT EXISTS tasks(
  payload TEXT NOT NULL, state TEXT NOT NULL, claim_id TEXT, result TEXT,
  idempotency_key TEXT UNIQUE NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS task_queue ON tasks(role_id,state,seq);
-CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL, entity_id TEXT, actor TEXT NOT NULL, details TEXT NOT NULL, created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL, entity_id TEXT, actor TEXT NOT NULL, details TEXT NOT NULL, created_at REAL NOT NULL, prev_hash TEXT, hash TEXT);
 """
+
+
+def _audit_hash(prev_hash, event, entity_id, actor, details_json, created_at):
+    material = json.dumps([prev_hash, event, entity_id, actor, details_json, created_at],
+                          ensure_ascii=False, separators=(',', ':'))
+    return hashlib.sha256(material.encode('utf-8')).hexdigest()
+
+
+def migrate_audit(db):
+    """Add the audit hash chain and backfill rows created before it existed."""
+    columns = {row[1] for row in db.execute('PRAGMA table_info(audit)')}
+    for name in ('prev_hash', 'hash'):
+        if name not in columns:
+            db.execute('ALTER TABLE audit ADD COLUMN ' + name + ' TEXT')
+    prev = '0' * 64
+    last = db.execute('SELECT hash FROM audit ORDER BY seq DESC LIMIT 1').fetchone()
+    if last is not None and last['hash']:
+        prev = last['hash']
+    # Only rows without a hash are backfilled. Existing chained rows are not
+    # rewritten, so a tampered history stays detectable instead of being
+    # silently re-sealed on the next startup.
+    rows = db.execute('SELECT seq,event,entity_id,actor,details,created_at,hash FROM audit '
+                      'WHERE hash IS NULL ORDER BY seq').fetchall()
+    if rows:
+        first = rows[0]['seq']
+        before = db.execute('SELECT hash FROM audit WHERE seq<? ORDER BY seq DESC LIMIT 1', (first,)).fetchone()
+        prev = before['hash'] if before is not None and before['hash'] else '0' * 64
+    for row in rows:
+        digest = _audit_hash(prev, row['event'], row['entity_id'], row['actor'],
+                             row['details'], row['created_at'])
+        db.execute('UPDATE audit SET prev_hash=?,hash=? WHERE seq=?', (prev, digest, row['seq']))
+        prev = digest
 
 
 def create_app(db_path: str, admin_token: str, default_model: str = "", admin_token_file: str | None = None, search_provider=None, egress=None) -> FastAPI:
@@ -262,6 +294,7 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
             sync_login_credential(db, connection['asset_id'])
         migrate_local(db)
         migrate_lifecycle(db)
+        migrate_audit(db)
         # Schema 7: asset credential rotation keeps a previous token hash for an
         # optional grace window so a rollout can overlap token switches.
         asset_columns = {r[1] for r in db.execute("PRAGMA table_info(assets)")}
@@ -336,8 +369,13 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
         # Details are scrubbed so a command or payload echoed into an audit event
         # cannot persist a secret into the audit trail.
         safe = scrubbing.redact_structure(details) if details else details
-        db.execute("INSERT INTO audit(event,entity_id,actor,details,created_at) VALUES(?,?,?,?,?)",
-                   (event, entity_id, actor, json.dumps(safe, ensure_ascii=False), time.time()))
+        details_json = json.dumps(safe, ensure_ascii=False)
+        created_at = time.time()
+        previous = db.execute('SELECT hash FROM audit ORDER BY seq DESC LIMIT 1').fetchone()
+        prev_hash = previous['hash'] if previous is not None and previous['hash'] else '0' * 64
+        digest = _audit_hash(prev_hash, event, entity_id, actor, details_json, created_at)
+        db.execute("INSERT INTO audit(event,entity_id,actor,details,created_at,prev_hash,hash) VALUES(?,?,?,?,?,?,?)",
+                   (event, entity_id, actor, details_json, created_at, prev_hash, digest))
 
     def bearer(value):
         if not value or not value.startswith("Bearer "):
@@ -660,20 +698,28 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
             row = db.execute('SELECT payload,asset_id FROM tasks WHERE id=?', (task_id,)).fetchone()
             payload = json.loads(row['payload'])
             steps = payload.get('steps') or []
-            if payload.get('kind') == 'change' and any(s.get('program') == '__verified_patch_v1__' for s in steps):
+            if payload.get('kind') == 'change' and any(s.get('program') in ('__verified_patch_v1__', '__verified_file_v1__', '__verified_service_v1__') for s in steps):
                 from .actions import payload_hash
                 digest = payload_hash(steps, row['asset_id'], payload['run_as'])
-                entries = _previews.view(db, task_id)
-                if (not previewed or len(steps) != 1 or len(entries) != 1 or entries[0]['truncated']
-                        or payload.get('preview') is not True or payload['approval']['payload_sha256'] != digest
-                        or (body or {}).get('payload_sha256') != digest
-                        or (body or {}).get('result_sha256') != entries[0]['result_sha256']):
-                    raise HTTPException(409, 'Verified patch requires explicit payload and preview result hashes')
-                payload.pop('preview')
-                payload['approval']['result_sha256'] = entries[0]['result_sha256']
+                service_verified = steps[0].get('program') == '__verified_service_v1__'
+                if service_verified:
+                    if (len(steps) != 1 or payload['approval']['payload_sha256'] != digest
+                            or ((body or {}).get('payload_sha256') not in (None, digest))):
+                        raise HTTPException(409, 'Verified service change requires the matching payload hash')
+                    details.update(payload_sha256=digest,
+                                   verification=steps[0]['params']['verification'])
+                else:
+                    entries = _previews.view(db, task_id)
+                    if (not previewed or len(steps) != 1 or len(entries) != 1 or entries[0]['truncated']
+                            or payload.get('preview') is not True or payload['approval']['payload_sha256'] != digest
+                            or (body or {}).get('payload_sha256') != digest
+                            or (body or {}).get('result_sha256') != entries[0]['result_sha256']):
+                        raise HTTPException(409, 'Verified patch requires explicit payload and preview result hashes')
+                    payload.pop('preview')
+                    payload['approval']['result_sha256'] = entries[0]['result_sha256']
+                    details.update(payload_sha256=digest, result_sha256=entries[0]['result_sha256'],
+                                   verification=steps[0]['params']['verification'])
                 db.execute('UPDATE tasks SET payload=?,claim_id=NULL WHERE id=?', (json.dumps(payload), task_id))
-                details.update(payload_sha256=digest, result_sha256=entries[0]['result_sha256'],
-                               verification=steps[0]['params']['verification'])
             if previewed:
                 details['previewed'] = True
             audit(db, "task.approved", task_id, "admin", details)
@@ -967,5 +1013,21 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
         with transaction() as db:
             return [{**dict(r), "details": json.loads(r["details"])} for r in db.execute(
                 "SELECT * FROM audit WHERE " + ' AND '.join(clauses) + " ORDER BY seq " + order + " LIMIT ?", (*args, limit))]
+
+    @app.get("/api/v1/audit/verify", dependencies=[Depends(admin)])
+    def verify_audit():
+        """Recompute the append-only audit chain without exposing its rows."""
+        with transaction(write=False) as db:
+            prev = '0' * 64
+            count = 0
+            for row in db.execute('SELECT seq,event,entity_id,actor,details,created_at,prev_hash,hash '
+                                  'FROM audit ORDER BY seq'):
+                count += 1
+                expected = _audit_hash(prev, row['event'], row['entity_id'], row['actor'],
+                                       row['details'], row['created_at'])
+                if row['prev_hash'] != prev or row['hash'] != expected:
+                    return {'valid': False, 'checked': count, 'first_bad_seq': row['seq']}
+                prev = expected
+            return {'valid': True, 'checked': count, 'first_bad_seq': None}
 
     return app

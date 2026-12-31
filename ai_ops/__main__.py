@@ -57,6 +57,10 @@ def main():
         from .asset_lifecycle import start_offline_worker
         stop, thread = start_offline_worker(app.state.transaction, app.state.audit)
         background.append((stop, thread))
+    if os.environ.get("AI_OPS_LEASE_WATCH_ENABLED", "1") == "1":
+        from .leases import start_lease_worker
+        stop, thread = start_lease_worker(app.state.transaction, app.state.audit)
+        background.append((stop, thread))
     try:
         uvicorn.run(app, host=os.environ.get("AI_OPS_HOST", "127.0.0.1"), port=port, access_log=False)
     finally:

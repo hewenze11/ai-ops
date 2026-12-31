@@ -1,5 +1,6 @@
-"""Task leases (observation only) and explicit operator resolution of unknown runs."""
+"""Task leases, safe lease-expiry accounting, and explicit operator resolution."""
 import json
+import logging
 import time
 
 from fastapi import Depends, Header, HTTPException
@@ -49,6 +50,69 @@ def lease_view(db, task_id, now=None):
         return None
     return {'lease_id': row['lease_id'], 'expires_at': row['expires_at'], 'expired': row['expires_at'] <= now,
             'closed': row['closed_at'] is not None}
+
+
+def expire_leases(transaction, audit, now=None):
+    """Turn expired in-flight claims into an explicit unknown outcome.
+
+    A dead Agent never reports, so without this pass its task stayed ``claimed``
+    forever and blocked the whole role turn. Expiry is NOT a retry: the task
+    becomes ``unknown`` (the same state an Agent uses when it cannot tell what
+    happened), the lease closes, and an operator must resolve it. A late result
+    from the old Agent is refused because the task is no longer ``claimed``.
+    """
+    now = time.time() if now is None else now
+    expired = []
+    from .turns import set_turn_state
+    with transaction() as db:
+        rows = db.execute(
+            "SELECT l.task_id,l.lease_id,l.expires_at,t.turn_id,t.claim_id,t.asset_id "
+            "FROM task_leases l JOIN tasks t ON t.id=l.task_id "
+            "WHERE l.closed_at IS NULL AND l.expires_at<=? AND t.state='claimed'",
+            (now,)).fetchall()
+        for row in rows:
+            result = json.dumps({
+                'claim_id': row['claim_id'], 'status': 'unknown', 'exit_code': None,
+                'stdout': '', 'stderr': '', 'error_code': 'LEASE_EXPIRED_NO_RESULT',
+                'output_truncated': False,
+            }, ensure_ascii=False)
+            changed = db.execute(
+                "UPDATE tasks SET state='unknown',result=?,updated_at=? "
+                "WHERE id=? AND state='claimed' AND claim_id=?",
+                (result, now, row['task_id'], row['claim_id']))
+            if not changed.rowcount:
+                continue
+            db.execute('UPDATE task_leases SET closed_at=? WHERE task_id=? AND closed_at IS NULL',
+                       (now, row['task_id']))
+            if row['turn_id']:
+                set_turn_state(db, row['turn_id'], 'blocked_unknown', 'EXECUTION_UNKNOWN')
+            details = {'lease_id': row['lease_id'], 'asset_id': row['asset_id'],
+                       'expired_at': row['expires_at'], 'error_code': 'LEASE_EXPIRED_NO_RESULT'}
+            db.execute('INSERT INTO task_controls(task_id,event,actor,details,created_at) '
+                       'VALUES(?,?,?,?,?)',
+                       (row['task_id'], 'lease.expired_unknown', 'service', _json(details), now))
+            audit(db, 'task.lease_expired_unknown', row['task_id'], 'service', details)
+            expired.append({'task_id': row['task_id'], 'asset_id': row['asset_id']})
+    return expired
+
+
+def start_lease_worker(transaction, audit, poll_seconds=15):
+    """Background pass so an expired claim has a final path without an API call."""
+    import threading
+    log = logging.getLogger(__name__)
+    stop = threading.Event()
+
+    def run():
+        while not stop.is_set():
+            try:
+                expire_leases(transaction, audit)
+            except Exception as error:
+                log.warning('Lease expiry iteration failed: %s', type(error).__name__)
+            stop.wait(poll_seconds)
+
+    thread = threading.Thread(target=run, name='task-lease-worker', daemon=True)
+    thread.start()
+    return stop, thread
 
 
 class Resolution(StrictModel):

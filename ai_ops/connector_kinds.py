@@ -126,7 +126,7 @@ def change_commands(task: dict) -> list[tuple[dict, str, list[str]]]:
             rebuilt = actions.expand(action, params)
         except actions.ChangeRejected as error:
             raise KindRejected(str(error)) from None
-        if rebuilt['program'] == '__verified_patch_v1__':
+        if rebuilt['program'] in ('__verified_patch_v1__', '__verified_file_v1__', '__verified_service_v1__'):
             raise KindRejected('VERIFIED_PATCH_REQUIRES_AGENT')
         if step.get('program') != rebuilt['program'] or step.get('args') != rebuilt['args']:
             raise KindRejected('ACTION_EXPANSION_MISMATCH:' + action)

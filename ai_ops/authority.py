@@ -22,7 +22,7 @@ def claim_allowed(db, task):
     if payload.get('tool') in AGENT_ONLY_TOOLS or payload.get('program') in AGENT_ONLY_PROGRAMS:
         if kind != 'readonly' or asset['connection_type'] != 'agent':
             return False
-    if kind == 'change' and any(s.get('program') == '__verified_patch_v1__' for s in payload.get('steps', []) if isinstance(s, dict)):
+    if kind == 'change' and any(s.get('program') in ('__verified_patch_v1__', '__verified_file_v1__', '__verified_service_v1__') for s in payload.get('steps', []) if isinstance(s, dict)):
         if asset['connection_type'] != 'agent':
             return False
     if kind == 'reveal':

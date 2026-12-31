@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from ai_ops.app import create_app
 from test_control import env, submit, claim, finish, ADMIN
 from test_execution import newer, api
+from ai_ops.leases import expire_leases
 
 
 def test_claim_opens_lease_and_refresh_extends_it(env):
@@ -40,6 +41,42 @@ def test_expired_lease_is_never_reassigned(env):
     # The queue must still be blocked; a stale lease is observation, not a retry.
     assert claim(env).json()['task'] is None
     assert c.get('/api/v1/tasks/' + task['id'], headers=h).json()['state'] == 'claimed'
+
+
+def test_expired_claim_becomes_unknown_and_is_resolvable(env):
+    c, h, _, path = env
+    task = newer(env)
+    submit(env, key='request-002')
+    with sqlite3.connect(path) as db:
+        db.execute('UPDATE task_leases SET expires_at=0 WHERE task_id=?', (task['id'],))
+    expired = expire_leases(c.app.state.transaction, c.app.state.audit)
+    assert [row['task_id'] for row in expired] == [task['id']]
+    stored = c.get('/api/v1/tasks/' + task['id'], headers=h).json()
+    assert stored['state'] == 'unknown' and stored['lease']['closed'] is True
+    assert stored['result']['status'] == 'unknown' and stored['result']['error_code'] == 'LEASE_EXPIRED_NO_RESULT'
+    attention = c.get('/api/v1/operator/attention', headers=h).json()
+    assert attention['unknown_executions'][0]['id'] == task['id']
+    controls = c.get('/api/v1/tasks/' + task['id'] + '/controls', headers=h).json()
+    assert controls[-1]['event'] == 'lease.expired_unknown'
+    # Still never reassigned; the operator explicitly abandons it to unblock.
+    assert claim(env).json()['task'] is None
+    resolved = c.post('/api/v1/tasks/' + task['id'] + '/resolve', headers=h,
+                      json={'action': 'abandon', 'note': 'agent never returned', 'confirm_task_id': task['id']})
+    assert resolved.status_code == 200
+    assert claim(env).json()['task'] is not None
+
+
+def test_late_result_after_lease_expiry_is_refused(env):
+    c, h, _, path = env
+    task = newer(env)
+    with sqlite3.connect(path) as db:
+        db.execute('UPDATE task_leases SET expires_at=0 WHERE task_id=?', (task['id'],))
+    expire_leases(c.app.state.transaction, c.app.state.audit)
+    late = finish(env, task, 'succeeded')
+    assert late.status_code == 409
+    assert c.get('/api/v1/tasks/' + task['id'], headers=h).json()['state'] == 'unknown'
+    # Running the sweep again is a no-op.
+    assert expire_leases(c.app.state.transaction, c.app.state.audit) == []
 
 
 def test_result_closes_lease(env):

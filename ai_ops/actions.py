@@ -289,7 +289,7 @@ def expand(action: str, params: dict) -> dict:
     if not isinstance(params, dict):
         raise ChangeRejected('PARAMS_INVALID')
     verification = None
-    if action == 'file.patch' and 'verification' in params:
+    if action in ('file.patch', 'file.write', 'file.append', 'service.restart', 'service.reload') and 'verification' in params:
         params = dict(params)
         verification = params.pop('verification')
         if (not isinstance(verification, dict) or set(verification) != {'endpoint', 'policy_sha256', 'rollback'}
@@ -298,6 +298,10 @@ def expand(action: str, params: dict) -> dict:
                 or verification['rollback'] not in ('manual', 'restore_base')):
             raise ChangeRejected('INVALID_PATCH_VERIFICATION')
         _check_param('sha256', verification['policy_sha256'], 'policy_sha256')
+    if verification is not None and action == 'file.write' and params.get('base_sha256') is None:
+        raise ChangeRejected('VERIFIED_FILE_REQUIRES_EXISTING')
+    if verification is not None and action.startswith('service.') and verification['rollback'] != 'manual':
+        raise ChangeRejected('VERIFIED_SERVICE_ROLLBACK_MANUAL_ONLY')
     allowed = spec['params']
     optional = spec.get('optional') or frozenset()
     required = set(allowed) - set(optional)
@@ -308,7 +312,12 @@ def expand(action: str, params: dict) -> dict:
     timeout = 30 if action.startswith('service.') else 120
     if verification is not None:
         clean['verification'] = dict(verification)
-    return {'action': action, 'params': clean, 'program': '__verified_patch_v1__' if verification else spec['program'], 'args': argv,
+    program = spec['program']
+    if verification:
+        program = '__verified_file_v1__' if action.startswith('file.') else '__verified_service_v1__'
+    return {'action': action, 'params': clean,
+            'program': program,
+            'args': argv,
             'identity': spec['identity'](clean), 'timeout_seconds': timeout,
             'auto_approvable': spec['auto_approvable'], 'risk': spec['risk']}
 
@@ -321,8 +330,8 @@ def normalize(change_set) -> list[dict]:
              if isinstance(item, dict)] if all(isinstance(i, dict) for i in change_set) else None
     if steps is None:
         raise ChangeRejected('CHANGE_SET_SHAPE')
-    if len(steps) != 1 and any(s['program'] == '__verified_patch_v1__' for s in steps):
-        raise ChangeRejected('VERIFIED_PATCH_MUST_BE_SINGLE')
+    if len(steps) != 1 and any(s['program'] in ('__verified_patch_v1__', '__verified_file_v1__', '__verified_service_v1__') for s in steps):
+        raise ChangeRejected('VERIFIED_CHANGE_MUST_BE_SINGLE')
     return steps
 
 

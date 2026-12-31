@@ -312,6 +312,8 @@ export type RunState = (typeof RUN_STATES)[number];
 /** One entry of `payload.steps`; `params` is whatever the action needs. */
 export type RunStep = {
   action: string;
+  program?: string | null;
+  args?: string[] | null;
   params?: Record<string, unknown> | null;
   [key: string]: unknown;
 };
@@ -322,6 +324,8 @@ export type RunPayload = {
   reason?: string | null;
   preview?: boolean;
   steps?: RunStep[] | null;
+  /** The hash the service binds an approval to; verified patches need it verbatim. */
+  approval?: { payload_sha256?: string | null; result_sha256?: string | null } | null;
   [key: string]: unknown;
 };
 
@@ -872,11 +876,14 @@ export const answerQuestion = (turnId: string, questionId: string, answer: unkno
     answer,
   );
 
-export const approveTask = (taskId: string, reason?: string) =>
-  api.post<unknown>(
-    `/api/v1/tasks/${encodeURIComponent(taskId)}/approve`,
-    reason && reason.trim() ? { reason: reason.trim() } : {},
-  );
+export type ApproveTaskBody = {
+  reason?: string;
+  payload_sha256?: string;
+  result_sha256?: string;
+};
+
+export const approveTask = (taskId: string, body: ApproveTaskBody = {}) =>
+  api.post<unknown>(`/api/v1/tasks/${encodeURIComponent(taskId)}/approve`, body);
 
 export const rejectTask = (taskId: string, reason: string) =>
   api.post<unknown>(`/api/v1/tasks/${encodeURIComponent(taskId)}/reject`, { reason });

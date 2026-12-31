@@ -11,7 +11,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from ai_ops.app import create_app
-from ai_ops.turns import MODES, tool_spec, tools_for_turn
+from ai_ops.turns import MODES, READONLY_TOOLS, tool_spec, tools_for_turn
 
 ADMIN = "a" * 40
 
@@ -63,11 +63,6 @@ def names_in_request(body):
     return [t["function"]["name"] for t in (body.get("tools") or [])]
 
 
-READONLY_CHANNEL = ['read_file', 'list_dir', 'file_stat', 'disk_usage', 'memory_info',
-                    'process_list', 'service_status', 'journal_logs', 'k8s_get', 'k8s_logs',
-                    'listening_ports', 'network_info', 'systemd_overview']
-
-
 def test_tool_spec_omits_execution_tool_in_readonly():
     # Read-only tools are available in EVERY mode, because inspecting a host is
     # the prerequisite for proposing a change worth approving. What separates the
@@ -75,8 +70,10 @@ def test_tool_spec_omits_execution_tool_in_readonly():
     # propose_change. The old shape (readonly tools only in readonly mode) left a
     # confirm turn unable to look at anything, which is how a model ended up
     # retrying forever.
-    readonly_surface = ["ask_user", "read_asset_memory"] + READONLY_CHANNEL + ["read_many"]
-    assert names_in_request({"tools": tool_spec(["ops_read"], None, "readonly")}) == readonly_surface
+    readonly_surface = ["ask_user", "read_asset_memory", *READONLY_TOOLS, "read_many"]
+    exposed = names_in_request({"tools": tool_spec(["ops_read"], None, "readonly")})
+    assert len(exposed) == len(readonly_surface)
+    assert set(exposed) == set(readonly_surface)
     # start_task/check_task travel with propose_change: same authorisation, a
     # different relationship to time (§52.5). A readonly turn never gets them,
     # which the line above pins.

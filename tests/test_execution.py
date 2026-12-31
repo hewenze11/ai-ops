@@ -9,10 +9,10 @@ from ai_ops.app import create_app
 from test_control import env, submit, claim, finish, ADMIN
 
 
-def newer(env):
+def newer(env, protocol='1.1'):
     c, _, tokens, _ = env
     submit(env)
-    return c.post('/api/v1/agents/a/claim', headers=tokens['a'], json={'protocol_version': '1.1'}).json()['task']
+    return c.post('/api/v1/agents/a/claim', headers=tokens['a'], json={'protocol_version': protocol}).json()['task']
 
 
 def api(env, task, suffix, body):
@@ -58,8 +58,9 @@ def test_running_cancel_only_request_then_acknowledge(env):
     assert claim(env).json()['task'] is not None
 
 
-def test_cancelled_without_request_rejected(env):
-    task = newer(env)
+@pytest.mark.parametrize('protocol', ['1.1', '1.2', '1.3'])
+def test_cancelled_without_request_rejected(env, protocol):
+    task = newer(env, protocol)
     assert api(env, task, '/result', {'status': 'cancelled'}).status_code == 409
 
 
@@ -74,12 +75,22 @@ def test_cancel_completion_race_keeps_true_result_stops_parent(env):
     assert c.get('/api/v1/turns/' + stored['turn_id'], headers=h).json()['state'] == 'cancelled'
 
 
-def test_turn_cancel_uses_remote_handshake(env):
+@pytest.mark.parametrize('protocol', ['1.1', '1.2', '1.3'])
+def test_turn_cancel_uses_remote_handshake(env, protocol):
     c, h, _, _ = env
-    task = newer(env)
-    turn = c.get('/api/v1/tasks/' + task['id'], headers=h).json()['turn_id']
-    assert c.post('/api/v1/turns/' + turn + '/cancel', headers=h).json()['state'] == 'cancel_requested'
-    assert c.get('/api/v1/turns/' + turn, headers=h).json()['state'] == 'waiting_tool'
+    task = newer(env, protocol)
+    task_url = '/api/v1/tasks/' + task['id']
+    turn_url = '/api/v1/turns/' + c.get(task_url, headers=h).json()['turn_id']
+    assert api(env, task, '/control', {}).json()['cancel_requested'] is False
+    assert c.post(turn_url + '/cancel', headers=h).json()['state'] == 'cancel_requested'
+    assert c.get(task_url, headers=h).json()['state'] == 'claimed'
+    assert c.get(turn_url, headers=h).json()['state'] == 'waiting_tool'
+    assert api(env, task, '/control', {}).json()['cancel_requested'] is True
+    report = {'status': 'cancelled', 'error_code': 'CANCELLED_BY_OPERATOR'}
+    assert api(env, task, '/result', report).status_code == 200
+    assert api(env, task, '/result', report).json()['duplicate'] is True
+    assert c.get(task_url, headers=h).json()['state'] == 'cancelled'
+    assert c.get(turn_url, headers=h).json()['state'] == 'cancelled'
 
 
 def test_cancel_unknown_never_unblocks(env):

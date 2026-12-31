@@ -315,7 +315,8 @@ class LocalExecutor:
         base['stdout'] = bytes(out[:chunk]).decode('utf-8', 'replace')
         base['stderr'] = bytes(err[:chunk]).decode('utf-8', 'replace')
         base['exit_code'] = exit_code
-        base['output_truncated'] = len(out) > chunk or len(err) > chunk
+        # _append caps the buffer at CHUNK; at the ceiling completeness is unknown.
+        base['output_truncated'] = len(out) >= chunk or len(err) >= chunk
         base['status'] = 'succeeded' if exit_code == 0 else 'failed'
         base['error_code'] = base['error_code'] or (None if exit_code == 0
                                                     else 'READONLY_EXIT_' + str(exit_code))

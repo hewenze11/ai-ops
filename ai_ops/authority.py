@@ -18,6 +18,13 @@ def claim_allowed(db, task):
             return False
     payload = json.loads(task['payload'])
     kind = payload.get('kind', 'shell')
+    from .readonly_tools import AGENT_ONLY_PROGRAMS, AGENT_ONLY_TOOLS
+    if payload.get('tool') in AGENT_ONLY_TOOLS or payload.get('program') in AGENT_ONLY_PROGRAMS:
+        if kind != 'readonly' or asset['connection_type'] != 'agent':
+            return False
+    if kind == 'change' and any(s.get('program') == '__verified_patch_v1__' for s in payload.get('steps', []) if isinstance(s, dict)):
+        if asset['connection_type'] != 'agent':
+            return False
     if kind == 'reveal':
         # A reveal has no parent turn by design (an operator dispatches it, not
         # the model), so the turn-based checks below cannot apply. It carries

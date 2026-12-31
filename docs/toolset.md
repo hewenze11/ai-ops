@@ -49,14 +49,28 @@
 | `file_stat` | `stat` | 文件元数据 |
 | `disk_usage` | `df -h` | 文件系统用量 |
 | `memory_info` | `free -m` | 内存概况 |
+| `host_load` | `/proc/loadavg` | 1/5/15 分钟负载均值，不是 CPU 百分比 |
+| `host_uptime` | `/proc/uptime` | 运行时长和累计空闲秒数；跨核累计空闲可高于运行时长 |
+| `disk_io_counters` | `/proc/diskstats` | 各设备累计 I/O，不是瞬时速率；设备与分区、映射层不能直接求和 |
 | `process_list` | `ps -eo pid,ppid,user,pcpu,pmem,etime,args` | 进程列表 |
 | `service_status` | `systemctl status`（只读动词） | 单个 unit 状态 |
 | `journal_logs` | `journalctl -n N [-u unit] [-p 级别] [--since N分钟前]` | 系统日志，可按时间窗与级别过滤 |
 | `k8s_get` | `kubectl get [-n ns] [-o wide]` | K8s 查询 |
 | `k8s_logs` | `kubectl logs --tail N` | Pod 日志 |
+| `k8s_events` | `kubectl get events` | 单命名空间当前仍保留的 Events，不做 watch |
+| `k8s_rollout_status` | `kubectl get deployment.apps/<name>` 固定列 | 当前 Deployment 状态快照，不等待发布完成 |
+| `k8s_rollout_history` | `kubectl rollout history deployment.apps/<name>` | 保留的修订号和变更原因，不展开指定 revision 的 Pod 模板 |
 | `listening_ports` | `ss -lntup` | 监听中的 TCP/UDP 端口 |
 | `network_info` | `ip -br addr / route show / -br link / neigh show` | 地址、路由、链路、邻居表（不发包） |
+| `package_version` | `dpkg-query --show` 固定格式 | Debian/Ubuntu 本机包名、状态、版本；仅 `installed` 表示已安装，不查仓库、不支持 RPM |
+| `tls_certificate_expiry` | Agent 预配置 `health_checks` | 返回已验证服务端叶证书的到期时间；不验证通过就不给日期，不读取本地证书文件或私钥 |
+| `systemd_service_details` | `systemctl show` 固定属性 | 加载与运行状态、退出码、重启次数；结合 `journal_logs` 诊断失败，不读取环境和启动命令 |
+| `systemd_service_dependencies` | `systemctl show` 固定属性 | 直接依赖及顺序关系；`After`/`Before` 不代表强依赖 |
 | `systemd_overview` | `systemctl --failed / list-timers / list-units --type=service` | 失败单元、定时器、服务概览 |
+
+三个主机快照不接受路径或过滤参数，使用目标 Linux 环境中 `/usr/bin/head` 和固定的 `/proc` 文件。支持原生 Agent、Linux SSH/本机连接器；容器版 Agent 看到的是其执行环境的 `/proc` 视图，不代表完整宿主机。若 `output_truncated` 为真，不要用返回的部分设备计算全机汇总。已绑定的旧只读名单需显式加入新工具或更新平台默认名单。
+
+新增 K8s 诊断显式要求 `namespace`，只使用执行账号预设的 Kubernetes 上下文。不接收集群地址、context、kubeconfig 或任意 kubectl 参数。集群授权仍由 Kubernetes RBAC 强制执行：Events 需目标命名空间的 list 权限，状态需 get Deployment，历史还需 list ReplicaSets。不要给只读账号配置 admin kubeconfig。`generation` 与 `observedGeneration` 未对齐时，状态可能仍是上一版本；查询成功不表示发布成功。Events 有保留期，发布历史也可能被清理；若结果截断，不应将它当作完整列表。事件消息和 change-cause 是集群提供的文本，常规脱敏不保证识别所有敏感内容，应限制只读账号可见范围。
 
 多机同项只读走 `read_many`：一次最多 50 台，按结果分组（ok/unreachable/timeout/…），
 每台独立过名单与标签校验。
@@ -79,14 +93,14 @@
 
 | 运维域 | 已能通过白名单完成 | 缺口（只能靠 `shell.run` 或做不到） |
 |---|---|---|
-| 主机概况 | 内存、磁盘、进程、监听端口、地址/路由/链路/邻居、失败服务/定时器/服务列表、journal 时间窗与级别过滤 | 负载/uptime/IO/SMART/证书到期等快照（可用 `read_file` 读 /proc 作为临时替代） |
+| 主机概况 | 内存、磁盘、进程、负载、运行时长、磁盘 I/O 累计计数、监听端口、地址/路由/链路/邻居、失败服务/定时器/服务列表、journal 时间窗与级别过滤 | I/O 速率与历史、SMART、证书到期 |
 | 服务管理 | 查状态、重启、重载、启停 | `daemon-reload`、enable/disable、timer 触发、包安装/升级 |
-| 日志排障 | journal 按 unit、行数、时间、级别；完整采集窗口内的脱敏字面检索、分页与末尾选行 | 超出采集上限的大文件检索与尾部读取、容器 stdout 日志（Docker json-log）、应用日志目录权限（默认 ACL 只覆盖 `/var/log`、`/etc/nginx`、`/etc/systemd/system`、`/etc/ai-ops-agent`） |
-| 网络连通性 | 看本机地址、路由、监听端口、邻居 | DNS 解析、TCP/HTTP 探测、TLS 证书检查、防火墙规则（涉及出站能力与安全策略，待设计） |
-| 容器 | 无 | Docker/Compose ps/logs/inspect/stats；`docker` 组等价 root，不能简单给只读账号，需受控助手或显式 opt-in |
-| K8s | get/describe/logs/top/version、rollout restart | 全 namespace、label selector、events、rollout status/history/undo、scale、配置对象查看 |
+| 日志排障 | journal 按 unit、行数、时间、级别；完整采集窗口内的脱敏字面检索、分页与末尾选行 | GB 级日志扫描性能、容器日志分页和长窗口检索、应用日志目录权限（默认 ACL 只覆盖 `/var/log`、`/etc/nginx`、`/etc/systemd/system`、`/etc/ai-ops-agent`） |
+| 网络连通性 | 看本机地址、路由、监听端口、邻居；Agent 可检查预配置端点的解析、TCP、HTTP、TLS（默认关闭） | 防火墙规则查看；不开放任意目标、跳转或批量探测 |
+| 容器 | Linux 原生 Agent：`docker_list/status/inspect/stats/logs`，默认关闭；本地按账号、完整容器 ID 授权，日志单独开启 | Compose 项目视图、长日志窗口及容器变更。普通账号不加入 `docker` 组，不支持 SSH、本机连接器或批量读取。 |
+| K8s | get/describe/logs/top/version、单命名空间 Events、Deployment 发布状态与历史、rollout restart | 全 namespace、label selector、其他工作负载发布诊断、rollout undo、scale、配置对象查看 |
 | 配置变更 | 文本文件整写/片段替换/追加/恢复；服务重载 | 改 root 拥有文件时 Agent 的 ops 账号被属主检查拦住；无 chmod/chown/mkdir/rm/mv；无二进制/脚本传输；无包、用户、证书、防火墙、cron 管理 |
-| 验证闭环 | 改后可再读状态/日志/端口 | 没有 HTTP 健康检查、等待就绪再确认、指标时序查询 |
+| 验证闭环 | 原生 Agent 单个受控文件补丁可在审批绑定后检查 HTTP 就绪，并在明确条件下恢复文件；也可单独检查预配置 HTTP 端点 | 其他变更动作的自动验证与回滚、恢复后的服务复验、指标时序查询 |
 
 ## 4. 已落地（2026-12-17）
 
@@ -101,14 +115,20 @@
 
 ## 5. 下一批（按优先级，仍需逐个可独立验收）
 
-1. **大文件检索：连接器已支持有界扫描，Agent 与 GB 级性能待完成**。
+1. **大文件检索：Agent、SSH 和 POSIX local 支持有界扫描，GB 级性能待实测**。
+   新主服务只在领取带 `view` 的 `read_file` 时附带 `stream_policy: masked-lines-v1`。
+   新 Agent 对此类请求不分文件大小，在本机按行脱敏（含本地已知凭证）后筛选，只回传一页和 `stream_view`，不登记新凭证。
+   主服务校验退出状态、分页计数、字节数及每行匹配条件，不二次分页；匹配总数仍依赖执行端报告。
+   任一端未升级时沿用旧的整段采集路径，不保证大文件可检索。扫描规则由 Agent 仓库 `tools/sync_log_rules.py` 同步，发布前用 `--check` 对比两仓。
    SSH 和 POSIX local 对 `read_file.view` 超过 64 KiB 的输出按完整 UTF-8 行处理，先脱敏后筛选，
    不改变命令或账号。仅保留当前行和最多 200 条候选，正常 EOF、退出成功后才返回；不存整份文件，
    不从筛选结果登记凭证。SSH 仍传输全文，tail 也要完整扫描，不等于随机定位文件尾。
    适合单行应用日志，不适用于任意多行配置。识别到 PEM 标记或部分多行敏感字段时整次拒绝，
    规则并非覆盖所有格式。单行上限 16 KiB，结果 64 KiB，扫描上限 2 GiB（均按带行号的输出），
    仍受任务超时限制，扫描上限不代表性能承诺。超限、取消、断连及非正常退出不交付部分匹配。
-   小文件、Agent 和 journal/K8s 日志仍使用完整采集窗口内的 `read_sanitized`：
+   Linux 原生 Agent 隔离基准（Python 3.14.4、256 字节合成记录、以 `nobody` 读取）：1 GiB 普通样本在 34.1 秒完成（30.0 MiB/s），返回 1,024 个匹配中的最后 3 条；Agent 进程峰值 RSS 为 26.3 MiB，比扫描前记录的峰值高约 1.1 MiB（不含 OS 页缓存）。执行中取消约 1.3 ms 返回空结果，计时从进程内取消信号发出开始，不含平台链路延迟。128 MiB 每行触发脱敏的压力样本用时 142 秒（约 0.90 MiB/s；与另一轮扫描部分重叠，仅代表该次压力测试），说明密集脱敏不能按普通样本吞吐估算，应优先缩小或轮转日志范围。基准入口见 Agent 仓库 `tools/bench_file_view.py`；不代表 SSH、本机连接器或控制面端到端实测。
+   隔离端到端实测：协议 1.3 的 Linux 原生 Agent 真实领取 `read_file.view`，以 `nobody` 执行，控制面向测试模型返回经过脱敏的分页。运行中从浏览器控制台点击「终止」，控制面先请求取消，收到 Agent 回执后才显示「已取消」；Linux 读取进程退出、不返回部分结果，下一条只读任务可正常领单。此用例使用独立实例和模拟模型，不等同于发布包或真实模型验证。
+   SSH/local 小文件、旧协议路径和 journal/K8s 日志仍使用完整采集窗口内的 `read_sanitized`：
    `read_file`、`journal_logs`、`k8s_logs` 及其 `read_many` 复用原权限与 argv，
    不另设 `file.search`。可传 `view: {"contains":"timeout","limit":10,"tail":true}`。
    主服务只读已有脱敏内联结果，整段再次脱敏后按行做区分大小写的字面匹配（1–128 字符），

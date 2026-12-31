@@ -117,6 +117,33 @@ def finish(c, agent, task, status='succeeded'):
                  'stdout': 'x\n'})
 
 
+@pytest.mark.parametrize('streaming', [True, False])
+def test_agent_log_view_round_trip(env, streaming):
+    c, engine, app, agent, _ = env
+    send(c)
+    model = FakeModel([call('read_file', {'asset_id': 'host', 'run_as': 'ops_read',
+        'path': '/var/log/app.log', 'view': {'contains': 'timeout', 'offset': 1, 'limit': 1}}), final()])
+    engine.advance(model)
+    task = claim(c, agent)
+    assert task['stream_policy'] == 'masked-lines-v1'
+    url = '/api/v1/agents/host/tasks/' + task['id'] + '/result'
+    report = {'claim_id': task['claim_id'], 'status': 'succeeded', 'exit_code': 0,
+              'stdout': 'timeout B' if streaming else 'timeout A\ntimeout B\ntimeout C\n'}
+    meta = {'matches': 3, 'returned': 1, 'offset': 1, 'more': True}
+    if streaming:
+        for bad in [dict(meta, offset=0), dict(meta, more=False), dict(meta, returned=True), dict(meta, extra='x')]:
+            assert c.post(url, headers=agent, json=dict(report, stream_view=bad)).status_code == 422
+        report['stream_view'] = meta
+        for invalid in [{'exit_code': 1}, {'error_code': 'READONLY_TIMEOUT'}, {'stdout': 'unrelated'},
+                        {'stdout': 'timeout B\r'}, {'output_truncated': True}, {'stderr': 'failed'}]:
+            assert c.post(url, headers=agent, json={**report, **invalid}).status_code == 422
+    assert c.post(url, headers=agent, json=report).status_code == 200
+    assert c.post(url, headers=agent, json=report).json()['duplicate']
+    engine.advance(model)
+    output = json.loads([m for m in model.requests[-1]['messages'] if m['role'] == 'tool'][-1]['content'])
+    assert output['stdout'] == 'timeout B' and output['view'] == meta
+
+
 def test_two_reads_of_one_turn_run_together(env):
     """The point of the change: the model does not pay a round trip per file.
 

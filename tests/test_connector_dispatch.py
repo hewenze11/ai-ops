@@ -165,6 +165,22 @@ def test_local_readonly_builds_argv_not_a_command(monkeypatch):
     assert captured['argv'][:2] == ['/usr/bin/ls', '-a']
 
 
+def test_local_readonly_marks_saturated_snapshot_buffer(monkeypatch):
+    from types import SimpleNamespace
+    from ai_ops import connector_local
+
+    executor = _local()
+    with monkeypatch.context() as m:
+        m.setattr(connector_local, 'os', SimpleNamespace(name='posix'))
+        m.setattr(connector_local.subprocess, 'Popen', lambda *a, **kw: SimpleNamespace(
+            poll=lambda: 0, wait=lambda timeout: 0))
+        m.setattr(executor, '_pump', lambda proc, out, err, deadline, cancel:
+                  executor._append(out, b'x' * (connector_local.CHUNK + 1), False))
+        result = executor._run_readonly({'tool': 'disk_io_counters', 'params': {}}, None)
+    assert result['status'] == 'succeeded' and result['output_truncated'] is True
+    assert len(result['stdout']) == connector_local.CHUNK
+
+
 def test_local_readonly_tampered_argv_is_refused(monkeypatch):
     executor = _local()
     monkeypatch.setattr(executor, '_execute_argv',

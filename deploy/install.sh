@@ -27,13 +27,22 @@
 set -euo pipefail
 
 APP="ai-ops"
-IMAGE="${AI_OPS_IMAGE:-ghcr.io/hewenze11/ai-ops:latest}"
+# Release CI replaces this with the tag of the assets served alongside the script.
+RELEASE_TAG=""
+IMAGE_REPO="ghcr.io/hewenze11/ai-ops"
+DEFAULT_IMAGE="$IMAGE_REPO:${RELEASE_TAG:-latest}"
+IMAGE="${AI_OPS_IMAGE:-$DEFAULT_IMAGE}"
 DIR="${AI_OPS_DIR:-/opt/ai-ops}"
 PORT="8765"
 BIND="0.0.0.0"
 ASSUME_YES=0
 HARDENING=1
-RELEASE_BASE="${AI_OPS_RELEASE_BASE:-https://github.com/hewenze11/ai-ops/releases/latest/download}"
+if [ -n "$RELEASE_TAG" ]; then
+  RELEASE_URL="https://github.com/hewenze11/ai-ops/releases/download/$RELEASE_TAG"
+else
+  RELEASE_URL="https://github.com/hewenze11/ai-ops/releases/latest/download"
+fi
+RELEASE_BASE="${AI_OPS_RELEASE_BASE:-$RELEASE_URL}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -60,10 +69,13 @@ step() { printf '\n%s==> %s%s\n' "$C_STEP" "$*" "$C_OFF"; }
 
 ask() { # $1 问题；返回 0 表示同意
   [ "$ASSUME_YES" -eq 1 ] && return 0
-  if [ ! -e /dev/tty ]; then warn "非交互环境，不自动安装：$1"; return 1; fi
-  local reply
-  printf '%s [y/N] ' "$1"
-  read -r reply </dev/tty || true
+  local reply tty_fd
+  if ! { exec {tty_fd}</dev/tty; } 2>/dev/null; then
+    warn "非交互环境，不自动安装：$1"; return 1
+  fi
+  printf '%s [y/N] ' "$1" >&2
+  read -r reply <&"$tty_fd" || true
+  exec {tty_fd}<&-
   case "$reply" in [yY]|[yY][eE][sS]) return 0 ;; *) return 1 ;; esac
 }
 
@@ -310,28 +322,32 @@ if [ "$have_image" -eq 0 ]; then
   fi
 fi
 
-if [ "$have_image" -eq 0 ]; then
+if [ "$have_image" -eq 0 ] && [ "$IMAGE" = "$DEFAULT_IMAGE" ]; then
   step "改用发布包里的镜像文件"
-  TAR="/tmp/ai-ops-image.tar.gz"
-  rm -f "$TAR"
-  printf '正在下载 %s/ai-ops-image.tar.gz …\n' "$RELEASE_BASE" >&2
-  if curl -fL --retry 3 --retry-delay 2 -# -o "$TAR" "$RELEASE_BASE/ai-ops-image.tar.gz"; then
+  FALLBACK_DIR="$(mktemp -d)" || die "无法创建镜像下载临时目录"
+  trap 'rm -rf -- "$FALLBACK_DIR"' EXIT
+  asset=ai-ops-image.tar.gz
+  printf '正在下载 %s/%s …\n' "$RELEASE_BASE" "$asset" >&2
+  if curl -fL --retry 3 --retry-delay 2 -# -o "$FALLBACK_DIR/$asset" "$RELEASE_BASE/$asset" &&
+     curl -fsSL --retry 3 -o "$FALLBACK_DIR/$asset.sha256" "$RELEASE_BASE/$asset.sha256"; then
+    read -r expected _ < "$FALLBACK_DIR/$asset.sha256" || die "发布包校验文件无效"
+    [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]] || die "发布包校验文件无效"
+    (cd "$FALLBACK_DIR" && printf '%s  %s\n' "$expected" "$asset" | sha256sum --check --status) || die "发布包镜像 SHA-256 校验失败"
     printf '正在导入镜像…\n' >&2
-    load_out="$(docker load -i "$TAR")" || die "镜像导入失败：$TAR"
-    rm -f "$TAR"
-    # The exported tar carries the release tag (…:v0.1.0), not :latest. Point the
-    # config at what was actually loaded, or `compose up` would look for a tag
-    # that does not exist locally.
-    loaded="$(printf '%s\n' "$load_out" | awk '/Loaded image:/{print $3}' | tail -n 1)"
-    if [ -n "$loaded" ]; then
+    load_out="$(docker load -i "$FALLBACK_DIR/$asset")" || die "镜像导入失败"
+    loaded="$(printf '%s\n' "$load_out" | awk '/^Loaded image: /{print $3}')"
+    if [ -n "$RELEASE_TAG" ]; then
+      [ "$loaded" = "$IMAGE" ] || die "发布包内镜像不匹配：应为 $IMAGE"
+    else
+      [[ "$loaded" == "$IMAGE_REPO":v* && "$loaded" =~ ^[a-zA-Z0-9./:_-]+$ ]] || die "发布包内镜像不是主服务的版本标签"
       IMAGE="$loaded"
-      sed -i "s#^AI_OPS_IMAGE=.*#AI_OPS_IMAGE='$loaded'#" "$ENV_FILE"
+      sed -i "s#^AI_OPS_IMAGE=.*#AI_OPS_IMAGE=$loaded#" "$ENV_FILE"
     fi
+    docker image inspect "$IMAGE" >/dev/null 2>&1 || die "导入后找不到镜像 $IMAGE"
     ok "镜像已导入（$IMAGE）"
     have_image=1
   else
-    rm -f "$TAR"
-    warn "镜像文件也下载失败"
+    warn "镜像文件或校验文件下载失败"
   fi
 fi
 [ "$have_image" -eq 1 ] || die "拿不到镜像。可手动 docker pull 后加 --image 指定，或检查网络"
@@ -348,30 +364,37 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 
+[ "$ready" -eq 1 ] || die "服务未通过健康检查：cd $DIR && $COMPOSE --env-file ai-ops.env logs control"
+
 TOKEN="$(cat "$DIR/secrets/admin_token")"
 # A VPC box reports its private address first, which is useless to a human on the
 # internet, and the common echo services are partly blocked in mainland China, so
 # try several and ignore anything that comes back private.
 PUBLIC_IP=""
+if [ "$BIND" != "127.0.0.1" ]; then
 for svc in https://ip.3322.net https://ipinfo.io/ip https://myip.ipip.net https://api.ipify.org; do
   raw="$(curl -fsS --max-time 4 "$svc" 2>/dev/null || true)"
-  cand="$(printf '%s' "$raw" | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1)"
+  cand="$(printf '%s' "$raw" | grep -om1 -E '([0-9]{1,3}\.){3}[0-9]{1,3}' | sed -n '1p' || true)"
   case "$cand" in
     ""|127.*|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) continue ;;
   esac
   PUBLIC_IP="$cand"
   break
 done
+fi
 IP="$PUBLIC_IP"
 ADDRESS_NOTE=""
-if [ -z "$IP" ]; then
+if [ "$BIND" = "127.0.0.1" ]; then
+  IP="$BIND"
+  ADDRESS_NOTE="（仅本机可访问）"
+elif [ -z "$IP" ]; then
   IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
   ADDRESS_NOTE="（这是本机地址；从别的机器访问请换成服务器公网 IP）"
 fi
 [ -n "$IP" ] || IP="<你的服务器IP>"
 
 printf '\n'
-if [ "$ready" -eq 1 ]; then ok "服务已就绪"; else warn "服务还没通过健康检查，可能仍在启动：cd $DIR && $COMPOSE logs -f control"; fi
+ok "服务已就绪"
 
 # The closing text must match what actually happened, not what we intended:
 # a "protected" note after a --no-hardening install is worse than no note.

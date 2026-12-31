@@ -316,11 +316,9 @@ PROPOSE_CHANGE_SPEC = {'type': 'function', 'function': {'name': 'propose_change'
 # Tools whose result comes from the read-only channel (gate 1). They are a
 # closed set: the model picks a tool and structured parameters, and never sees
 # a free-form command string. Shared with the Agent's independent check.
-READONLY_TOOLS = ('read_file', 'list_dir', 'file_stat', 'disk_usage', 'memory_info',
-                  'process_list', 'service_status', 'journal_logs', 'k8s_get', 'k8s_logs',
-                  'listening_ports', 'network_info', 'systemd_overview')
+from .readonly_tools import AGENT_ONLY_TOOLS, PROGRAMS, ReadonlyRejected  # noqa: E402
 
-from .readonly_tools import ReadonlyRejected  # noqa: E402  (named in except below)
+READONLY_TOOLS = (*PROGRAMS, *AGENT_ONLY_TOOLS)
 
 READ_MANY = 'read_many'
 
@@ -330,7 +328,8 @@ READ_MANY = 'read_many'
 # leave "the turn's authority" undefined. The model chooses what to read and
 # where; the control plane alone decides how many run at once.
 def read_many_spec(allowed_tools=None):
-    tools = list(allowed_tools if allowed_tools is not None else READONLY_TOOLS)
+    tools = [tool for tool in (allowed_tools if allowed_tools is not None else PROGRAMS)
+             if tool in PROGRAMS]
     return {
         'type': 'function',
         'function': {
@@ -534,8 +533,9 @@ def tool_spec(users, search_provider=None, mode="confirm", egress=None, readonly
     # authority and belong in every mode too (§52.4). With no read tool allowed
     # there is nothing to fan out, so the tool is withheld rather than offered
     # as an always-refusing shell.
-    if allowed_reads:
-        specs.append(read_many_spec(sorted(allowed_reads)))
+    fanout_reads = allowed_reads.intersection(PROGRAMS)
+    if fanout_reads:
+        specs.append(read_many_spec(sorted(fanout_reads)))
     # readonly turns deliberately withhold the execution tool entirely. This is a
     # real capability boundary: a jailbroken prompt still has nothing to call.
     if users and mode != "readonly":
@@ -977,6 +977,8 @@ class RoleEngine:
                     if asset is None or asset['retired_at'] is not None \
                             or run_as not in json.loads(asset['allowed_users']) or run_as not in users_now:
                         raise ValueError('Account unavailable on asset')
+                    if name in AGENT_ONLY_TOOLS and asset['connection_type'] != 'agent':
+                        raise ValueError('TOOL_REQUIRES_AGENT')
                     if not readonly_tool_permitted(db, current, name, asset_id):
                         raise ValueError('TOOL_NOT_IN_READONLY_LIST')
                 except (ValueError, ReadonlyRejected):
@@ -997,7 +999,10 @@ class RoleEngine:
                     (task_id, current['role_id'], asset_id, json.dumps(payload, ensure_ascii=False),
                      'queued', payload['idempotency_key'], time.time(), time.time(), turn['id']))
                 db.execute("UPDATE role_turns SET state='waiting_tool',pending_task_id=? WHERE id=?", (task_id, turn['id']))
-                self.audit(db, 'task.submitted', task_id, 'model-tool', {'turn_id': turn['id'], 'kind': 'readonly', 'program': program, 'args': argv})
+                details = {'turn_id': turn['id'], 'kind': 'readonly', 'program': program, 'args': argv}
+                if name in AGENT_ONLY_TOOLS:
+                    details.update(tool=name, asset_id=asset_id, run_as=run_as, params=clean_params)
+                self.audit(db, 'task.submitted', task_id, 'model-tool', details)
                 return True
             if name == PROPOSE_CHANGE or name == START_TASK:
                 # Gate 3/4: the model proposes, the policy engine decides.
@@ -1021,6 +1026,11 @@ class RoleEngine:
                     if asset is None or asset['retired_at'] is not None \
                             or run_as not in json.loads(asset['allowed_users']) or run_as not in users_now:
                         raise ValueError('Account unavailable on asset')
+                    if steps[0]['program'] == '__verified_patch_v1__':
+                        if asset['connection_type'] != 'agent':
+                            raise actions.ChangeRejected('VERIFIED_PATCH_REQUIRES_AGENT')
+                        if not readonly_tool_permitted(db, current, 'health_http', asset_id):
+                            raise actions.ChangeRejected('VERIFIED_PATCH_CHECK_NOT_PERMITTED')
                     trigger = _trigger_of(db, current)
                 except actions.ChangeRejected as error:
                     # The change set itself is malformed or uses a denied path.

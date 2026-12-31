@@ -113,6 +113,39 @@ class CredentialHandle(StrictModel):
     kind: Literal['pattern', 'path', 'file', 'connector'] = 'pattern'
 
 
+class StreamView(StrictModel):
+    matches: int = Field(strict=True, ge=0, le=2**31)
+    returned: int = Field(strict=True, ge=0, le=200)
+    offset: int = Field(strict=True, ge=0, le=2**31)
+    more: bool = Field(strict=True)
+
+
+def _file_view(payload):
+    if payload.get('kind') == 'readonly' and payload.get('tool') == 'read_file':
+        return (payload.get('params') or {}).get('view')
+    return None
+
+
+def _check_stream_view(payload, result):
+    meta = result.stream_view
+    if meta is None:
+        return
+    view = _file_view(payload)
+    if (not view or result.status != 'succeeded' or result.exit_code != 0
+            or result.error_code is not None or result.output_truncated or result.stderr
+            or result.credentials or result.output_archives or result.previews or result.change_report):
+        raise HTTPException(422, 'Unexpected stream view')
+    limit = view.get('limit', 50)
+    start = max(0, meta.matches - limit) if view.get('tail') else view.get('offset', 0)
+    count = min(limit, max(0, meta.matches - start))
+    if (meta.offset != start or meta.returned != count or meta.more != (start + count < meta.matches)
+            or (count == 0 and result.stdout) or (count and result.stdout.count('\n') + 1 != count)
+            or '\r' in result.stdout or '\x00' in result.stdout
+            or (count and any(view.get('contains', '') not in line for line in result.stdout.split('\n')))
+            or len(result.stdout.encode('utf-8')) > 65536):
+        raise HTTPException(422, 'Stream page inconsistent with request')
+
+
 class Result(StrictModel):
     claim_id: str = Field(min_length=16, max_length=128)
     status: Literal["succeeded", "failed", "unknown", "cancelled"]
@@ -121,6 +154,7 @@ class Result(StrictModel):
     stderr: str = Field(default="", max_length=65536)
     error_code: str | None = Field(default=None, max_length=100)
     output_truncated: bool = False
+    stream_view: StreamView | None = None
     output_archives: dict | None = None
     # Per-step outcome for a change set, reported by the Agent that ran it.
     # This is BOOKKEEPING, not authority: the service already expanded and
@@ -388,7 +422,7 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
     install_asset_memory(app, transaction, audit, admin)
     from .alarms import install_alarms
     install_alarms(app, transaction, audit, admin)
-    from .execution import install_execution, cancel_task, check_archives
+    from .execution import TELEMETRY_PROTOCOLS, install_execution, cancel_task, check_archives
     from .retention import install_retention, policy_from_env
     retention_policy = policy_from_env(os.environ)
     install_execution(app, transaction, audit, admin, agent_auth, retention_policy)
@@ -623,6 +657,23 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
             previewed = db.execute('SELECT 1 FROM task_previews WHERE task_id=? LIMIT 1',
                                    (task_id,)).fetchone() is not None
             details = {'reason': note} if note else {}
+            row = db.execute('SELECT payload,asset_id FROM tasks WHERE id=?', (task_id,)).fetchone()
+            payload = json.loads(row['payload'])
+            steps = payload.get('steps') or []
+            if payload.get('kind') == 'change' and any(s.get('program') == '__verified_patch_v1__' for s in steps):
+                from .actions import payload_hash
+                digest = payload_hash(steps, row['asset_id'], payload['run_as'])
+                entries = _previews.view(db, task_id)
+                if (not previewed or len(steps) != 1 or len(entries) != 1 or entries[0]['truncated']
+                        or payload.get('preview') is not True or payload['approval']['payload_sha256'] != digest
+                        or (body or {}).get('payload_sha256') != digest
+                        or (body or {}).get('result_sha256') != entries[0]['result_sha256']):
+                    raise HTTPException(409, 'Verified patch requires explicit payload and preview result hashes')
+                payload.pop('preview')
+                payload['approval']['result_sha256'] = entries[0]['result_sha256']
+                db.execute('UPDATE tasks SET payload=?,claim_id=NULL WHERE id=?', (json.dumps(payload), task_id))
+                details.update(payload_sha256=digest, result_sha256=entries[0]['result_sha256'],
+                               verification=steps[0]['params']['verification'])
             if previewed:
                 details['previewed'] = True
             audit(db, "task.approved", task_id, "admin", details)
@@ -728,6 +779,8 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
             db.execute("UPDATE tasks SET state='claimed',claim_id=?,claimed_protocol=?,lease_seconds=?,claim_count=claim_count+1,updated_at=? WHERE id=?", (claim_id, body.protocol_version, LEASE_SECONDS, time.time(), row["id"]))
             open_lease(db, row['id'], asset_id, claim_id)
             audit(db, "task.claimed", row["id"], "agent:" + asset_id, {"claim_id": claim_id})
+            if _file_view(payload):
+                payload['stream_policy'] = 'masked-lines-v1'
             return {"protocol_version": body.protocol_version, "task": {"id": row["id"], "claim_id": claim_id, **payload}}
     @app.post("/api/v1/agents/{asset_id}/tasks/{task_id}/result")
     def report_result(asset_id: Identifier, task_id: str, body: Result, authorization: str | None = Header(default=None)):
@@ -759,6 +812,7 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
                     task_kind = task_payload.get('kind', 'shell')
                 except ValueError:
                     task_payload, task_kind = {}, 'shell'
+            _check_stream_view(task_payload, body)
             if task_kind != 'reveal':
                 body = Result(**scrubbing.redact_result(body.model_dump()))
             # A credential handle the Agent reported becomes an inventory entry
@@ -779,7 +833,8 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
                 raise HTTPException(409, "A different result is already recorded")
             if row["state"] != "claimed":
                 raise HTTPException(409, "Task is not claimed")
-            if body.status == 'cancelled' and (row['claimed_protocol'] not in ('1.1', '1.2') or row['cancel_requested_at'] is None):
+            if body.status == 'cancelled' and (row['claimed_protocol'] not in TELEMETRY_PROTOCOLS
+                                               or row['cancel_requested_at'] is None):
                 raise HTTPException(409, 'Cancelled outcome requires an acknowledged cancellation request')
             # A preview is not a completion: the host read the file, applied the
             # edits in memory and returned a diff. The task parks for a human and

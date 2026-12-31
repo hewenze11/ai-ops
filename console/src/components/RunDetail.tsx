@@ -30,6 +30,7 @@ import {
 } from "@/components/ui/dialog";
 import { api, getToken } from "@/lib/api";
 import { readRun, type RunPreview, type RunResult, type RunTaskDetail } from "@/lib/service";
+import { approvalBody, checkVerifiedPatch } from "@/lib/verified-patch";
 import {
   absoluteTime,
   copyText,
@@ -296,6 +297,13 @@ function DecisionPanel({ task, onDone }: { task: RunTaskDetail; onDone: () => vo
   const [reason, setReason] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const check = checkVerifiedPatch({
+    steps: task.payload?.steps,
+    payloadSha256: task.payload?.approval?.payload_sha256,
+    previews: task.previews,
+    previewEnabled: task.payload?.preview,
+  });
+  const blockReason = check.verified && !check.ok ? check.problem : null;
 
   const close = () => {
     if (busy) return;
@@ -313,10 +321,12 @@ function DecisionPanel({ task, onDone }: { task: RunTaskDetail; onDone: () => vo
     setBusy(true);
     try {
       if (mode === "approve") {
-        await api.post(
-          `/api/v1/tasks/${encodeURIComponent(task.id)}/approve`,
-          reason.trim() ? { reason: reason.trim() } : {},
-        );
+        const body = approvalBody(check, reason);
+        if (body === null) {
+          setError(blockReason ?? "校验补丁的摘要不完整，已拒绝提交批准。");
+          return;
+        }
+        await api.post(`/api/v1/tasks/${encodeURIComponent(task.id)}/approve`, body);
       } else {
         await api.post(`/api/v1/tasks/${encodeURIComponent(task.id)}/reject`, {
           reason: reason.trim(),
@@ -346,8 +356,45 @@ function DecisionPanel({ task, onDone }: { task: RunTaskDetail; onDone: () => vo
               主机已经读出真实文件并算好
               diff。批准后任务会在目标主机上真实执行；驳回则不会对主机做任何改动。
             </p>
+            {check.verified && (
+              <div
+                className={`mt-3 rounded-lg border px-3 py-2 ${blockReason ? "border-destructive/50 bg-destructive/[0.06]" : "border-primary/40 bg-primary/[0.05]"}`}
+              >
+                <p
+                  className={`text-[12px] font-semibold ${blockReason ? "text-destructive" : "text-primary"}`}
+                >
+                  校验补丁 · 批准时同时提交 payload 与 result 摘要
+                </p>
+                <p className="mt-1 text-[11.5px] leading-5 text-muted-foreground">
+                  批准请求会携带这两个摘要；它们必须与服务端逐字节一致，否则服务端不会执行。
+                </p>
+                {check.ok ? (
+                  <dl className="mt-1.5 grid gap-1 font-mono text-[10.5px]">
+                    <div className="min-w-0">
+                      <dt className="inline text-muted-foreground/70">payload_sha256 </dt>
+                      <dd className="inline break-all text-foreground/90">{check.payloadSha256}</dd>
+                    </div>
+                    <div className="min-w-0">
+                      <dt className="inline text-muted-foreground/70">result_sha256 </dt>
+                      <dd className="inline break-all text-foreground/90">{check.resultSha256}</dd>
+                    </div>
+                  </dl>
+                ) : null}
+                {blockReason ? (
+                  <p role="alert" className="mt-1.5 text-[12px] text-destructive">
+                    {blockReason}
+                  </p>
+                ) : null}
+              </div>
+            )}
             <div className="mt-3 flex flex-wrap gap-2">
-              <Button size="sm" onClick={() => setMode("approve")} className="gap-1.5">
+              <Button
+                size="sm"
+                onClick={() => setMode("approve")}
+                className="gap-1.5"
+                disabled={blockReason !== null}
+                title={blockReason ?? undefined}
+              >
                 <Check className="size-4" aria-hidden />
                 批准执行
               </Button>
@@ -378,7 +425,9 @@ function DecisionPanel({ task, onDone }: { task: RunTaskDetail; onDone: () => vo
             </DialogTitle>
             <DialogDescription className="text-[12.5px] leading-5">
               {mode === "approve"
-                ? "批准后任务将立即在目标主机上真实执行：上面列出的文件会被按 diff 改写。请确认你已经看过差异。"
+                ? check.verified
+                  ? "批准后将同时提交 payload_sha256 与 result_sha256 摘要；服务端核对一致后，任务才会在目标主机上按 diff 改写文件。"
+                  : "批准后任务将立即在目标主机上真实执行：上面列出的文件会被按 diff 改写。请确认你已经看过差异。"
                 : "驳回不会改动目标主机上的任何文件。请写清原因，它会记录在任务里。"}
             </DialogDescription>
           </DialogHeader>

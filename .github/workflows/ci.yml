@@ -63,7 +63,9 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           mkdir -p dist
-          cp deploy/install.sh dist/install.sh
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9][a-zA-Z0-9._-]*$ ]]
+          sed "s/^RELEASE_TAG=\"\"$/RELEASE_TAG=\"$GITHUB_REF_NAME\"/" deploy/install.sh > dist/install.sh
+          grep -Fx "RELEASE_TAG=\"$GITHUB_REF_NAME\"" dist/install.sh >/dev/null
           # Checksum the file by bare name: `sha256sum dist/install.sh` writes a
           # path that only resolves from the repo root, so a user who downloaded
           # just the two files into one directory gets "FAILED open or read".
@@ -74,8 +76,8 @@ jobs:
         # a host that cannot reach the registry.
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          IMAGE="ghcr.io/${{ github.repository }}:${{ github.ref_name }}"
-          docker image ls | head -5
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
+          docker image inspect "$IMAGE" --format '{{.Id}}'
           docker save "$IMAGE" | gzip -6 > dist/ai-ops-image.tar.gz
           ( cd dist && sha256sum ai-ops-image.tar.gz > ai-ops-image.tar.gz.sha256 )
           ls -lh dist/

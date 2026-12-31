@@ -1,0 +1,1 @@
+import{un as e}from"./verified-patch-BT8bA3XD.js";import{n as t}from"./RunDetail-KD225lht.js";import{t as n}from"./runs._id-JLaqO_Ia.js";var r=e();function i(){let{id:e}=n.useParams();return(0,r.jsx)(t,{id:e})}export{i as component};

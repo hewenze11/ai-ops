@@ -21,7 +21,9 @@ import {
   formatTime,
   rejectTask,
   unlockSensitiveHit,
+  type RunPreview,
 } from "@/lib/service";
+import { approvalBody, checkVerifiedPatch } from "@/lib/verified-patch";
 
 export type ApprovalCard = {
   kind: "approval";
@@ -35,6 +37,7 @@ export type ApprovalCard = {
   mode: string | null;
   steps: { action?: string; program?: string; args?: string[]; params?: Record<string, unknown>; timeout_seconds?: number }[];
   payload_sha256?: string | null;
+  previews?: RunPreview[] | null | undefined;
   reason: string;
   prompt: string | null;
   caller: string | null;
@@ -112,11 +115,27 @@ export function ApprovalCardView({ card, onDone }: { card: ApprovalCard; onDone:
   const [busy, setBusy] = useState<"approve" | "reject" | null>(null);
   const [error, setError] = useState("");
 
+  const check = checkVerifiedPatch({
+    steps: card.steps,
+    payloadSha256: card.payload_sha256,
+    previews: card.previews,
+  });
+  const blockReason = check.verified && !check.ok ? check.problem : null;
+
   const act = async (kind: "approve" | "reject") => {
     setError("");
+    if (kind === "approve" && blockReason) {
+      setError(blockReason);
+      return;
+    }
+    const body = kind === "approve" ? approvalBody(check) : null;
+    if (kind === "approve" && body === null) {
+      setError("校验补丁的摘要不完整，已拒绝提交批准。");
+      return;
+    }
     setBusy(kind);
     try {
-      if (kind === "approve") await approveTask(card.task_id);
+      if (kind === "approve") await approveTask(card.task_id, body ?? {});
       else await rejectTask(card.task_id, reason.trim() || "rejected by operator");
       onDone();
     } catch (problem) {
@@ -161,8 +180,34 @@ export function ApprovalCardView({ card, onDone }: { card: ApprovalCard; onDone:
 
       {card.run_as && <p className="mt-2 text-xs text-muted-foreground">执行账号：<span className="font-mono">{card.run_as}</span></p>}
       {card.reason && <p className="mt-1 text-xs text-muted-foreground">模型说明：{card.reason}</p>}
-      {card.payload_sha256 && (
+      {!check.verified && card.payload_sha256 && (
         <p className="mt-1 break-all font-mono text-[10px] text-muted-foreground">摘要 {card.payload_sha256}</p>
+      )}
+
+      {check.verified && (
+        <div
+          className={`mt-2 rounded border p-2 text-xs ${check.ok ? "border-primary/40 bg-primary/[0.04]" : "border-destructive/50 bg-destructive/[0.06]"}`}
+        >
+          <p className={`font-medium ${check.ok ? "text-primary" : "text-destructive"}`}>
+            校验补丁 · 批准时同时提交 payload 与 result 摘要
+          </p>
+          {check.ok ? (
+            <dl className="mt-1 space-y-1 font-mono text-[10px] text-muted-foreground">
+              <div>
+                <dt className="inline text-muted-foreground/70">payload_sha256 </dt>
+                <dd className="inline break-all text-foreground/90">{check.payloadSha256}</dd>
+              </div>
+              <div>
+                <dt className="inline text-muted-foreground/70">result_sha256 </dt>
+                <dd className="inline break-all text-foreground/90">{check.resultSha256}</dd>
+              </div>
+            </dl>
+          ) : (
+            <p role="alert" className="mt-1 text-destructive">
+              {check.problem}
+            </p>
+          )}
+        </div>
       )}
 
       <label className="mt-3 grid gap-1 text-xs text-muted-foreground">
@@ -173,7 +218,12 @@ export function ApprovalCardView({ card, onDone }: { card: ApprovalCard; onDone:
       {error && <p role="alert" className="mt-2 text-xs text-destructive">{error}</p>}
 
       <div className="mt-3 flex gap-2">
-        <Button size="sm" onClick={() => void act("approve")} disabled={busy !== null}>
+        <Button
+          size="sm"
+          onClick={() => void act("approve")}
+          disabled={busy !== null || blockReason !== null}
+          title={blockReason ?? undefined}
+        >
           <Check className="size-3" />{busy === "approve" ? "提交中…" : "批准执行"}
         </Button>
         <Button size="sm" variant="outline" onClick={() => void act("reject")} disabled={busy !== null}>

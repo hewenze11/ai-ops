@@ -14,6 +14,25 @@ MAX_RESULT = 65536
 _UNSAFE = re.compile(r'''(?ix)-----\s*(?:BEGIN|END)\b|(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization)[\w.-]*["']?\s*(?:[:=]\s*(?:[|>][+-]?|["'][^"']*)?)?$''')
 
 
+# Necessary substrings for every rule in baseline, scrubbing and the Agent's
+# additional patterns. Only ASCII and ordinary CJK ideographs qualify; all
+# other Unicode (including special IGNORECASE folds) uses the full rules.
+# This is independent of the user's query. No regex is skipped on a candidate.
+_MARKERS = ('-----', 'pass', 'pwd', 'secret', 'token', 'key', 'credential',
+            'authorization', 'basic', '://', 'akia', 'asia', 'gh', 'git', 'xox',
+            'sk-', 'aiza', 'eyj')
+
+
+_OTHER_UNICODE = re.compile(r'[^\x00-\x7f\u4e00-\u9fff]')
+
+
+def needs_rules(text):
+    if not text.isascii() and _OTHER_UNICODE.search(text):
+        return True
+    lower = text.lower()
+    return any(marker in lower for marker in _MARKERS)
+
+
 class ScanError(ValueError):
     pass
 
@@ -26,8 +45,13 @@ def for_payload(payload):
 
 
 class LogStream:
-    def __init__(self, view):
+    def __init__(self, view, *, literals=(), extra_mask=None, inline=INLINE):
         validate('read_file', view)
+        self.inline = inline
+        self.literals = tuple(value for value in literals if value and len(value) >= 4)
+        if any('\n' in value or '\r' in value for value in self.literals):
+            raise ScanError('VIEW_MULTILINE_UNSUPPORTED')
+        self.extra_mask = extra_mask
         self.term = view.get('contains', '')
         self.tail = view.get('tail', False)
         self.offset = view.get('offset', 0)
@@ -41,7 +65,7 @@ class LogStream:
         if self.total > MAX_SCAN:
             raise ScanError('VIEW_SCAN_LIMIT')
         self.pending.extend(data)
-        if self.total <= INLINE:
+        if self.inline and self.total <= self.inline:
             return
         records = self.pending.split(b'\n')
         self.pending = records.pop()
@@ -59,9 +83,16 @@ class LogStream:
             raise ScanError('VIEW_NOT_TEXT') from None
         if '\x00' in text or '\r' in text:
             raise ScanError('VIEW_NOT_TEXT')
-        if _UNSAFE.search(text):
-            raise ScanError('VIEW_MULTILINE_UNSUPPORTED')
-        clean = redact_text(text)
+        # Exact local literals are always masked, even on the fast path.
+        for literal in self.literals:
+            text = text.replace(literal, '[REDACTED]')
+        clean = text
+        if needs_rules(text):
+            if _UNSAFE.search(text):
+                raise ScanError('VIEW_MULTILINE_UNSUPPORTED')
+            clean = redact_text(text)
+            if self.extra_mask is not None:
+                clean = self.extra_mask(clean)
         if self.term in clean:
             self.matches += 1
             if self.tail or self.offset < self.matches <= self.offset + self.limit:
@@ -70,7 +101,7 @@ class LogStream:
     def finish(self, result):
         # Only called after EOF and successful exit. Small files keep the old
         # discovery and whole-text masking pipeline unchanged.
-        if self.total <= INLINE:
+        if self.inline and self.total <= self.inline:
             result['stdout'] = self.pending.decode('utf-8', 'replace')
             return result
         if self.pending:

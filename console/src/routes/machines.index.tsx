@@ -33,6 +33,7 @@ export function heartbeatLabel(
   connectionType?: string,
 ): { text: string; dot: string } {
   if (isOnDemandSsh(health, connectionType)) return { text: onDemand.text, dot: onDemand.dot };
+  if (health?.health_state === "disabled") return { text: "已停用", dot: "text-muted-foreground" };
   // 「从来没过心跳」没有执行状态可说：写「失联」等于暗示它连上过。
   if (neverReportedHeartbeat(health)) return { text: "—", dot: "text-muted-foreground" };
   if (!health || !health.online) return { text: "失联", dot: "text-destructive" };
@@ -47,6 +48,7 @@ export function heartbeatLabel(
 function healthLabel(health: Health | null, connectionType?: string) {
   if (isOnDemandSsh(health, connectionType)) return { text: onDemand.text, cls: onDemand.cls };
   if (!health) return { text: "无数据", cls: "text-destructive" };
+  if (health.health_state === "disabled") return { text: "已停用", cls: "text-muted-foreground" };
   if (!health.online) return { text: "离线", cls: "text-destructive" };
   if (health.health_state === "healthy") return { text: "正常", cls: "text-success" };
   if (health.health_state === "degraded") return { text: "告警", cls: "text-warning" };

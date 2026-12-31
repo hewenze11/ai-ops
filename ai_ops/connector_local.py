@@ -600,11 +600,17 @@ def start_local_connector_workers(app, transaction, audit, poll_seconds=1):
     def loop():
         while not stop.is_set():
             did = False
-            for asset_id in executor.targets():
-                if stop.is_set():
-                    break
-                if one(asset_id):
-                    did = True
+            try:
+                for asset_id in executor.targets():
+                    if stop.is_set():
+                        break
+                    if one(asset_id):
+                        did = True
+            except Exception:
+                # A transient database lock or malformed queued row must not
+                # kill the only worker that keeps this host online. Back off
+                # one poll and try again.
+                did = False
             if not did:
                 stop.wait(poll_seconds)
 

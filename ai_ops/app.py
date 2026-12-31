@@ -343,7 +343,12 @@ def create_app(db_path: str, admin_token: str, default_model: str = "", admin_to
         for row in interrupted:
             set_turn_state(db, row['id'], 'failed', 'MODEL_CALL_INTERRUPTED')
             db.execute("UPDATE model_calls SET state='failed',error_code='MODEL_CALL_INTERRUPTED',finished_at=? WHERE turn_id=? AND state='calling'", (time.time(), row['id']))
-            db.execute("INSERT INTO audit(event,entity_id,actor,details,created_at) VALUES('model.interrupted',?,'service','{}',?)", (row['id'], time.time()))
+            previous = db.execute('SELECT hash FROM audit ORDER BY seq DESC LIMIT 1').fetchone()
+            prev_hash = previous['hash'] if previous is not None and previous['hash'] else '0' * 64
+            created_at = time.time()
+            digest = _audit_hash(prev_hash, 'model.interrupted', row['id'], 'service', '{}', created_at)
+            db.execute("INSERT INTO audit(event,entity_id,actor,details,created_at,prev_hash,hash) VALUES('model.interrupted',?,'service','{}',?,?,?)",
+                       (row['id'], created_at, prev_hash, digest))
 
     @contextmanager
     def transaction(write=True):

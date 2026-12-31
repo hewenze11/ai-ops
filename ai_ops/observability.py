@@ -1,5 +1,6 @@
 """Derived inventory and transport-aware health; no synthetic agent heartbeats."""
 import json
+import os
 import time
 from fastapi import Depends, HTTPException
 from . import scrubbing
@@ -97,8 +98,10 @@ def health_view(db, asset, app, now=None):
         source = 'local_worker'
         local = db.execute('SELECT enabled FROM local_host WHERE asset_id=?', (aid,)).fetchone()
         worker = getattr(app.state, 'local_worker_thread', None)
-        online = bool(local and local['enabled'] and worker and worker.is_alive())
-        state = 'disabled' if not local or not local['enabled'] else ('healthy' if online else 'offline')
+        enabled = bool(local and local['enabled']
+                       and os.environ.get('AI_OPS_LOCAL_CONNECTOR_ENABLED', '1') == '1')
+        online = bool(enabled and worker and worker.is_alive())
+        state = 'disabled' if not enabled else ('healthy' if online else 'offline')
         presence = None
     else:
         # SSH has no heartbeat; absence of agent_presence is not evidence of failure.
@@ -137,7 +140,9 @@ def inventory_assets(db, users=None):
     local = db.execute('SELECT asset_id,enabled FROM local_host WHERE id=1').fetchone()
     out = []
     for r in db.execute('SELECT * FROM assets WHERE retired_at IS NULL ORDER BY id'):
-        if local and r['id'] == local['asset_id'] and not local['enabled']:
+        if local and r['id'] == local['asset_id'] and (
+                not local['enabled']
+                or os.environ.get('AI_OPS_LOCAL_CONNECTOR_ENABLED', '1') != '1'):
             continue
         available = json.loads(r['allowed_users'])
         if users is not None:
